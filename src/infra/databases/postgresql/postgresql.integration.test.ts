@@ -702,6 +702,275 @@ integrationDescribe("PostgreSQL adapter integration", () => {
       expect([liveA, liveB].filter(Boolean)).toHaveLength(1);
     });
 
+    describe("coordination between confirmation and issuance", () => {
+      // Each repository instance stands in for a separate manager sharing the database.
+      const expiresAt = () => new Date(Date.now() + 60_000);
+      const magicLinkTable = "magic_links";
+
+      async function storedPassword(userId: string): Promise<string> {
+        const { rows } = await pool.query<{ password: string }>(
+          `SELECT password FROM ${schema}.${userTable} WHERE id = $1`,
+          [userId]
+        );
+        return rows[0].password;
+      }
+
+      async function createMagicLinkTable(): Promise<void> {
+        await pool.query(`
+          CREATE TABLE ${schema}.${magicLinkTable} (
+            id          BIGSERIAL PRIMARY KEY,
+            user_id     BIGINT NOT NULL REFERENCES ${schema}.${userTable}(id) ON DELETE CASCADE,
+            lookup_key  TEXT NOT NULL UNIQUE,
+            token_hash  TEXT NOT NULL,
+            expires_at  TIMESTAMPTZ NOT NULL,
+            used_at     TIMESTAMPTZ NULL,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `);
+      }
+
+      async function insertMagicLink(userId: string, lookupKey: string): Promise<void> {
+        await pool.query(
+          `INSERT INTO ${schema}.${magicLinkTable} (user_id, lookup_key, token_hash, expires_at)
+           VALUES ($1, $2, 'h', NOW() + INTERVAL '10 minutes')`,
+          [userId, lookupKey]
+        );
+      }
+
+      async function linkUsedAt(lookupKey: string): Promise<Date | null> {
+        const { rows } = await pool.query<{ used_at: Date | null }>(
+          `SELECT used_at FROM ${schema}.${magicLinkTable} WHERE lookup_key = $1`,
+          [lookupKey]
+        );
+        return rows[0].used_at;
+      }
+
+      /** Wait until some session is blocked on a lock while running SQL matching `pattern`. */
+      async function waitForBlocked(pattern: string): Promise<void> {
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const { rows } = await pool.query<{ count: string }>(
+            `SELECT count(*) FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock' AND query ILIKE $1`,
+            [`%${pattern}%`]
+          );
+          if (Number(rows[0].count) > 0) return;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        throw new Error(`No session became blocked on: ${pattern}`);
+      }
+
+      it("only one of two concurrent issuances through different instances can change the password", async () => {
+        await createActionTokenTable();
+        const userId = await createUser("concurrent_instances_user");
+        const managerA = tokenRepo();
+        const managerB = tokenRepo();
+
+        await Promise.all([
+          managerA.createSuperseding({
+            userId,
+            purpose,
+            selector: "sel-a",
+            tokenHash: "ha",
+            expiresAt: expiresAt()
+          }),
+          managerB.createSuperseding({
+            userId,
+            purpose,
+            selector: "sel-b",
+            tokenHash: "hb",
+            expiresAt: expiresAt()
+          })
+        ]);
+
+        const outcomes = [
+          await managerA.commitRecovery({
+            selector: "sel-a",
+            purpose,
+            userId,
+            passwordHash: "hash-a"
+          }),
+          await managerB.commitRecovery({
+            selector: "sel-b",
+            purpose,
+            userId,
+            passwordHash: "hash-b"
+          })
+        ];
+
+        expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
+        await expect(storedPassword(userId)).resolves.toBe(outcomes[0].ok ? "hash-a" : "hash-b");
+      });
+
+      // The race from review: a new token is issued while an earlier confirmation's password
+      // write is still pending. The new issuance must wait for that confirmation to commit,
+      // so it cannot be redeemed first and then overwritten, and is not retired by it.
+      it("holds a new issuance back until a pending password write commits", async () => {
+        await createActionTokenTable();
+        const userId = await createUser("delayed_write_user");
+        const managerA = tokenRepo();
+        const managerB = tokenRepo();
+
+        await managerA.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel-a",
+          tokenHash: "ha",
+          expiresAt: expiresAt()
+        });
+
+        // Hold the user row so A's password write blocks inside its transaction.
+        const blocker = await pool.connect();
+        const finished: string[] = [];
+        try {
+          await blocker.query("BEGIN");
+          await blocker.query(`SELECT id FROM ${schema}.${userTable} WHERE id = $1 FOR UPDATE`, [
+            userId
+          ]);
+
+          const pendingA = managerA
+            .commitRecovery({ selector: "sel-a", purpose, userId, passwordHash: "hash-a" })
+            .then((outcome) => {
+              finished.push("confirm-a");
+              return outcome;
+            });
+          await waitForBlocked("SET password");
+
+          const pendingB = managerB
+            .createSuperseding({
+              userId,
+              purpose,
+              selector: "sel-b",
+              tokenHash: "hb",
+              expiresAt: expiresAt()
+            })
+            .then((token) => {
+              finished.push("issue-b");
+              return token;
+            });
+          await waitForBlocked("pg_advisory_xact_lock");
+          expect(finished).toEqual([]);
+
+          await blocker.query("COMMIT");
+
+          await expect(pendingA).resolves.toEqual({ ok: true, magicLinksInvalidated: false });
+          await expect(pendingB).resolves.not.toBeNull();
+          expect(finished).toEqual(["confirm-a", "issue-b"]);
+        } finally {
+          await blocker.query("ROLLBACK").catch(() => undefined);
+          blocker.release();
+        }
+
+        // B was issued after A committed, so A did not retire it and it still works.
+        await expect(
+          managerB.commitRecovery({ selector: "sel-b", purpose, userId, passwordHash: "hash-b" })
+        ).resolves.toEqual({ ok: true, magicLinksInvalidated: false });
+        await expect(storedPassword(userId)).resolves.toBe("hash-b");
+      });
+
+      it("rolls everything back when revoking an existing magic link fails", async () => {
+        await createActionTokenTable();
+        await createMagicLinkTable();
+        const userId = await createUser("revocation_failure_user");
+        await insertMagicLink(userId, "existing-link");
+        const tokens = new PostgresActionTokenRepository(
+          schema,
+          actionTokenTable,
+          pool,
+          schema,
+          userTable,
+          schema,
+          magicLinkTable
+        );
+        await tokens.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+        const commit = { selector: "sel", purpose, userId, passwordHash: "new-hash" };
+
+        await pool.query(`
+          CREATE FUNCTION ${schema}.block_revocation() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'revocation blocked'; END $$
+        `);
+        await pool.query(`
+          CREATE TRIGGER block_revocation BEFORE UPDATE ON ${schema}.${magicLinkTable}
+          FOR EACH ROW EXECUTE FUNCTION ${schema}.block_revocation()
+        `);
+
+        await expect(tokens.commitRecovery(commit)).resolves.toEqual({
+          ok: false,
+          reason: "revocation_failed"
+        });
+        await expect(storedPassword(userId)).resolves.toBe("hash");
+        await expect(linkUsedAt("existing-link")).resolves.toBeNull();
+
+        // Nothing was spent, so the same token works once revocation can succeed.
+        await pool.query(`DROP TRIGGER block_revocation ON ${schema}.${magicLinkTable}`);
+        await expect(tokens.commitRecovery(commit)).resolves.toEqual({
+          ok: true,
+          magicLinksInvalidated: true
+        });
+        await expect(storedPassword(userId)).resolves.toBe("new-hash");
+        await expect(linkUsedAt("existing-link")).resolves.toBeInstanceOf(Date);
+      });
+
+      // A recovery-only manager sharing the database with a magic-link login manager. The
+      // table is named explicitly, as the README requires when magicLink is not enabled.
+      it("lets a recovery-only manager revoke links issued by another manager", async () => {
+        await createActionTokenTable();
+        await createMagicLinkTable();
+
+        const crypto = new BcryptAdapter();
+        const users = new PostgresUserRepository(schema, userTable, pool);
+        const user = await users.create({
+          email: "sharedlinks@example.com",
+          username: "sharedlinks",
+          passwordHash: await crypto.hashPassword("OriginalPassword!2026-unused")
+        });
+        await insertMagicLink(user.id, "login-manager-link");
+
+        const deliveries: RecoveryDelivery[] = [];
+        let delivered!: () => void;
+        const firstDelivery = new Promise<void>((resolve) => {
+          delivered = resolve;
+        });
+        const auth = await createAuthManager({
+          adapter: new PostgresAdapter({
+            ...connectOptions,
+            magicLinkSchema: schema,
+            magicLinkTableName: magicLinkTable
+          }),
+          authTypes: ["credentials", "recovery"],
+          recovery: {
+            deliver: (delivery) => {
+              deliveries.push(delivery);
+              delivered();
+            }
+          }
+        });
+
+        try {
+          await auth.recovery.request("sharedlinks@example.com");
+          await firstDelivery;
+
+          const confirmed = await auth.recovery.confirm(
+            deliveries[0].token,
+            `Rk9!-${randomUUID()}`
+          );
+
+          expect(confirmed).toMatchObject({
+            success: true,
+            data: { magicLinksInvalidated: true }
+          });
+          await expect(linkUsedAt("login-manager-link")).resolves.toBeInstanceOf(Date);
+        } finally {
+          await auth.disconnectDB();
+        }
+      });
+    });
+
     // End to end through the public API: request, deliver, confirm, then log in with the
     // new password. The second confirm with the same token must fail.
     it("recovers an account through the public API", async () => {
@@ -716,19 +985,26 @@ integrationDescribe("PostgreSQL adapter integration", () => {
       });
 
       const deliveries: RecoveryDelivery[] = [];
+      let delivered!: () => void;
+      const firstDelivery = new Promise<void>((resolve) => {
+        delivered = resolve;
+      });
       const auth = await createAuthManager({
         adapter: new PostgresAdapter(connectOptions),
         authTypes: ["credentials", "recovery"],
-        recovery: { deliver: (delivery) => void deliveries.push(delivery) }
+        recovery: {
+          deliver: (delivery) => {
+            deliveries.push(delivery);
+            delivered();
+          }
+        }
       });
 
       try {
         const requested = await auth.recovery.request("pwreset@example.com");
         expect(requested.httpCode).toBe(202);
-        // Token issuance and delivery run in the background after request() returns.
-        // Wait long enough for the DB write and delivery callback to complete before
-        // asserting, so the pool is not closed by a failed assertion mid-flight.
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        // Issuance and delivery run in the background after request() returns.
+        await firstDelivery;
         expect(deliveries).toHaveLength(1);
 
         const unknown = await auth.recovery.request("nobody@example.com");

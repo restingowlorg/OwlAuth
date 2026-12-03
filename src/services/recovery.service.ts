@@ -68,11 +68,11 @@ export type RecoveryServiceConfig = {
  */
 export class RecoveryService {
   /**
-   * Floor under every `request()` response.
+   * Minimum duration of every `request()` call.
    *
-   * The work differs by a database write and a delivery call depending on whether the
-   * address exists, so without a floor the duration itself would answer the question the
-   * identical response body refuses to.
+   * Together with moving all address-dependent work after the response, this keeps the
+   * duration from answering the question the identical response body refuses to. It is a
+   * floor, not a guarantee of identical timing.
    */
   private static readonly MIN_REQUEST_RESPONSE_TIME_MS = 300;
 
@@ -124,18 +124,22 @@ export class RecoveryService {
   /**
    * Begin recovery. Always reports acceptance, whatever happened internally.
    *
-   * Both paths do comparable crypto work before the response so the floor is not the only
-   * thing levelling them. All account-specific work — the account-status check, the token
-   * write, and delivery — runs entirely in the background after the floor fires, so a slow
-   * database write cannot extend the known-account response beyond the unknown-account one.
-   * Each path emits an audit event saying what really occurred, so an operator watching the
-   * sink can tell an unknown address from a storage failure even though the caller cannot.
+   * Before the response, every path does the same things: one lookup and comparable crypto
+   * work, then the wait for the minimum duration. Everything else, on every path, is queued
+   * to run after `request()` has resolved: the "unknown address" audit event, the error
+   * report, and for a known account the status check, token write and delivery. Each path
+   * still emits an audit event saying what really occurred, so an operator watching the sink
+   * can tell an unknown address from a storage failure even though the caller cannot.
+   *
+   * This keeps that work out of the awaited path. It does not make response times
+   * identical: the lookup itself, and load on the process, can still vary.
    */
   async request(
     email: string,
     options?: { correlationId?: string }
   ): Promise<AuthResult<RequestRecoveryResult>> {
     const startedAt = Date.now();
+    let afterResponse: () => void | Promise<void>;
 
     try {
       const user = await this.users.findByEmail(email);
@@ -146,53 +150,58 @@ export class RecoveryService {
       await this.crypto.hashToken(`${PURPOSE}:${decoy}`);
 
       if (!user) {
+        afterResponse = () =>
+          this.logger.audit({
+            type: "PASSWORD_RECOVERY_FAILURE",
+            email,
+            metadata: { reason: "User not found" },
+            correlationId: options?.correlationId
+          });
+      } else {
+        // Expiry counts from when the request arrived, so the wait for the minimum duration
+        // does not shorten the token's lifetime.
+        const expiresAt = new Date(startedAt + this.tokenTtlMs);
+        afterResponse = () => this.issueAndDeliver(user, expiresAt, options);
+      }
+    } catch (err: unknown) {
+      afterResponse = () => {
+        this.logger.error("Recovery request exception", err, { email }, options?.correlationId);
         this.logger.audit({
           type: "PASSWORD_RECOVERY_FAILURE",
           email,
-          metadata: { reason: "User not found" },
+          metadata: { reason: "Internal error" },
           correlationId: options?.correlationId
         });
-
-        return await this.acceptedResponse(startedAt);
-      }
-
-      // Compute expiry relative to when the request arrived, not when the background
-      // work fires, so the floor wait does not shorten the token's usable lifetime.
-      const expiresAt = new Date(startedAt + this.tokenTtlMs);
-      const response = await this.acceptedResponse(startedAt);
-
-      // All account-specific work fires in the background, deferred to the next microtask
-      // after the caller's await on request() resumes. Promise.resolve().then() guarantees
-      // that the caller sees the returned response before issueAndDeliver starts, so a slow
-      // DB write or delivery call cannot be observed by callers timing the endpoint.
-      void Promise.resolve()
-        .then(() => this.issueAndDeliver(user, options, expiresAt))
-        .catch(() => {
-          // issueAndDeliver catches and logs all errors internally.
-        });
-
-      return response;
-    } catch (err: unknown) {
-      this.logger.error("Recovery request exception", err, { email }, options?.correlationId);
-      this.logger.audit({
-        type: "PASSWORD_RECOVERY_FAILURE",
-        email,
-        metadata: { reason: "Internal error" },
-        correlationId: options?.correlationId
-      });
-
-      return await this.acceptedResponse(startedAt);
+      };
     }
+
+    const response = await this.acceptedResponse(startedAt);
+    RecoveryService.runAfterResponse(afterResponse);
+    return response;
   }
 
   /**
-   * Account-status check, token issuance, and delivery — everything that only runs for a
-   * known account and cannot affect the response time.
+   * Run `work` on a later turn of the event loop. `setImmediate` waits until the caller's
+   * code after `await request()` has run, however many async layers sit between, so even a
+   * synchronous audit sink or delivery callback cannot hold up the result. Errors are dropped
+   * here; every piece of work passed in reports its own failures.
+   */
+  private static runAfterResponse(work: () => void | Promise<void>): void {
+    setImmediate(() => {
+      void Promise.resolve()
+        .then(work)
+        .catch(() => {});
+    });
+  }
+
+  /**
+   * Account-status check, token issuance and delivery: everything that runs only for a
+   * known account. Called after the response, so none of it adds to the response time.
    */
   private async issueAndDeliver(
     user: { id: string; email: string },
-    options: { correlationId?: string } | undefined,
-    expiresAt: Date
+    expiresAt: Date,
+    options?: { correlationId?: string }
   ): Promise<void> {
     try {
       if (await this.isRecoveryBlocked(user.id)) {
@@ -445,10 +454,10 @@ export class RecoveryService {
 
       const newHash = await this.crypto.hashPassword(newPassword);
 
-      // Atomically consume the token, write the new password, and revoke magic links in one
-      // database transaction (PostgreSQL) or serialized sequence (MongoDB). This closes the
-      // race where a new token could be issued and a second confirm land after the first
-      // consume but before the first password write.
+      // Consume the token, revoke magic links, write the new password and retire the user's
+      // other tokens in one database transaction (PostgreSQL) or serialized sequence
+      // (MongoDB). This closes the race where a new token could be issued and a second
+      // confirm land after the first consume but before the first password write.
       const commit = await this.actionTokens.commitRecovery({
         selector: parsed.selector,
         purpose: PURPOSE,
@@ -482,9 +491,8 @@ export class RecoveryService {
           };
         }
 
-        // revocation_failed — PostgreSQL: the whole transaction rolled back, so neither the
-        // password nor the token was changed; the user can retry. MongoDB: the password was
-        // already written but magic-link revocation failed.
+        // revocation_failed — every adapter leaves the password unchanged when links cannot
+        // be revoked, so a new password is never in force alongside live magic links.
         this.logger.audit({
           type: "PASSWORD_RECOVERY_FAILURE",
           userId: user.id,
@@ -494,12 +502,11 @@ export class RecoveryService {
         return {
           success: false,
           data: undefined,
-          message: "Could not revoke active sessions. Please try the recovery again.",
+          message:
+            "Could not revoke active sessions, so the password was not changed. Please try again.",
           httpCode: 500
         };
       }
-
-      await this.invalidateRemainingTokens(user.id, options?.correlationId);
 
       const { magicLinksInvalidated } = commit;
 
@@ -541,29 +548,6 @@ export class RecoveryService {
         message: "Failed to complete password recovery",
         httpCode: 500
       };
-    }
-  }
-
-  /**
-   * Retire the user's other recovery tokens once one has been redeemed. Best-effort: the
-   * password is already changed, and every remaining token still expires on its own.
-   */
-  private async invalidateRemainingTokens(userId: string, correlationId?: string): Promise<void> {
-    try {
-      const invalidated = await this.actionTokens.invalidateByUserId(userId, PURPOSE);
-      if (!invalidated) {
-        this.logger.warn(
-          "Failed to invalidate remaining recovery tokens after recovery.",
-          { userId },
-          correlationId
-        );
-      }
-    } catch (err: unknown) {
-      this.logger.warn(
-        "Failed to invalidate remaining recovery tokens after recovery.",
-        { userId, error: err instanceof Error ? err.message : "Unknown error" },
-        correlationId
-      );
     }
   }
 }

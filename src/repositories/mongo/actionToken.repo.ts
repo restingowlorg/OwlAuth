@@ -1,4 +1,4 @@
-import { Collection, ObjectId } from "mongodb";
+import { Collection, Filter, ObjectId, UpdateFilter } from "mongodb";
 import {
   ActionToken,
   ActionTokenPurpose,
@@ -12,17 +12,19 @@ import {
   IMongoUserDoc
 } from "../../infra/databases/mongo/types";
 
+/**
+ * Coordination between issuance and confirmation lives in the database, not in this process,
+ * so it holds for every repository instance and every process sharing the collections.
+ *
+ * Each issued token takes the next number from a per-user, per-purpose counter on the user
+ * document (`action_token_seq.<purpose>`) and stores it as `issue_seq`. Confirmation writes
+ * the password with a filter requiring the counter to still equal the token's number. MongoDB
+ * applies a single-document update atomically, so the check and the password write cannot be
+ * separated: once a newer token has been issued, an older one can no longer change the
+ * password, even if it was consumed first.
+ */
 export class MongoActionTokenRepo implements ActionTokenRepository {
   private collection: Collection<IMongoActionTokenDoc>;
-  /**
-   * Shared serialization queue for all per-(userId, purpose) operations.
-   *
-   * Both `createSuperseding` and `commitRecovery` chain onto this queue for the same key,
-   * so a new token cannot be issued while a confirmation is in flight and vice versa
-   * (in-process serialization only — the cross-process residual window noted in the
-   * contracts still applies on standalone MongoDB deployments).
-   */
-  private pendingOps = new Map<string, Promise<unknown>>();
 
   constructor(
     collection: Collection<IMongoActionTokenDoc>,
@@ -32,20 +34,22 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
     this.collection = collection;
   }
 
-  /** Chain `op` after any in-flight operation for the same `key`, then register it. */
-  private chainOp<T>(key: string, op: () => Promise<T>): Promise<T> {
-    const previous = this.pendingOps.get(key) ?? Promise.resolve(null);
-    const result: Promise<T> = previous.catch(() => null).then(op);
-    // Store a swallowed version so a failed op does not poison subsequent chains, and keep a
-    // reference to that same object for the cleanup comparison below.
-    const stored = result.catch(() => undefined);
-    this.pendingOps.set(key, stored);
-    void stored.finally(() => {
-      if (this.pendingOps.get(key) === stored) {
-        this.pendingOps.delete(key);
-      }
-    });
-    return result;
+  private static seqField(purpose: ActionTokenPurpose): string {
+    return `action_token_seq.${purpose}`;
+  }
+
+  /** Live tokens issued before `issueSeq`. Tokens without a number count as older. */
+  private static issuedBefore(issueSeq: number | undefined): Filter<IMongoActionTokenDoc> {
+    if (issueSeq === undefined) return { issue_seq: { $exists: false } };
+    return { $or: [{ issue_seq: { $lt: issueSeq } }, { issue_seq: { $exists: false } }] };
+  }
+
+  private static parseUserId(userId: UserId): ObjectId | null {
+    try {
+      return new ObjectId(userId);
+    } catch {
+      return null;
+    }
   }
 
   private static toToken(doc: IMongoActionTokenDoc): ActionToken {
@@ -70,14 +74,26 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
     tokenHash: string;
     expiresAt: Date;
   }): Promise<ActionToken> {
-    const now = new Date();
-
-    let userObjectId: ObjectId;
-    try {
-      userObjectId = new ObjectId(input.userId);
-    } catch {
+    const userObjectId = MongoActionTokenRepo.parseUserId(input.userId);
+    if (!userObjectId) {
       throw new Error(`[Auth:MongoActionTokenRepo] '${input.userId}' is not a valid user id`);
     }
+
+    return this.insertToken(input, userObjectId);
+  }
+
+  private async insertToken(
+    input: {
+      userId: UserId;
+      purpose: ActionTokenPurpose;
+      selector: string;
+      tokenHash: string;
+      expiresAt: Date;
+    },
+    userObjectId: ObjectId,
+    issueSeq?: number
+  ): Promise<ActionToken> {
+    const now = new Date();
 
     const doc: Omit<IMongoActionTokenDoc, "_id"> = {
       user_id: userObjectId,
@@ -87,7 +103,8 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
       expires_at: input.expiresAt,
       used_at: null,
       created_at: now,
-      updated_at: now
+      updated_at: now,
+      ...(issueSeq !== undefined ? { issue_seq: issueSeq } : {})
     };
 
     const result = await this.collection.insertOne(doc as unknown as IMongoActionTokenDoc);
@@ -134,10 +151,12 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
   }
 
   /**
-   * Serialized invalidate-then-insert. Concurrent calls for the same user+purpose are
-   * queued so each one runs after the previous fully commits — the second writer's
-   * updateMany therefore sees and supersedes the first writer's inserted token.
-   * This is in-process serialization; use PostgreSQL for a cross-process guarantee.
+   * Take the next issue number, insert the token carrying it, then retire older tokens.
+   *
+   * The number, not the retirement, is what supersedes: `commitRecovery` accepts only the
+   * latest one. Two concurrent issuances may both leave a token marked unused (each retires
+   * only tokens numbered below its own), but only the higher-numbered one can be redeemed.
+   * Retiring older tokens is therefore housekeeping, and its failure does not fail issuance.
    */
   async createSuperseding(input: {
     userId: UserId;
@@ -146,18 +165,44 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
     tokenHash: string;
     expiresAt: Date;
   }): Promise<ActionToken | null> {
-    return this.chainOp(`${input.userId}:${input.purpose}`, async () => {
-      try {
-        const now = new Date();
-        await this.collection.updateMany(
-          { user_id: new ObjectId(input.userId), purpose: input.purpose, used_at: null },
-          { $set: { used_at: now, updated_at: now } }
-        );
-        return await this.create(input);
-      } catch {
-        return null;
-      }
-    });
+    const userObjectId = MongoActionTokenRepo.parseUserId(input.userId);
+    if (!userObjectId) return null;
+
+    let issueSeq: number;
+    let token: ActionToken;
+    try {
+      const counter = await this.userCollection.findOneAndUpdate(
+        { _id: userObjectId },
+        {
+          $inc: { [MongoActionTokenRepo.seqField(input.purpose)]: 1 }
+        } as UpdateFilter<IMongoUserDoc>,
+        { returnDocument: "after", projection: { action_token_seq: 1 } }
+      );
+      const seq = counter?.action_token_seq?.[input.purpose];
+      if (typeof seq !== "number") return null;
+      issueSeq = seq;
+
+      token = await this.insertToken(input, userObjectId, issueSeq);
+    } catch {
+      return null;
+    }
+
+    try {
+      const now = new Date();
+      await this.collection.updateMany(
+        {
+          user_id: userObjectId,
+          purpose: input.purpose,
+          used_at: null,
+          ...MongoActionTokenRepo.issuedBefore(issueSeq)
+        },
+        { $set: { used_at: now, updated_at: now } }
+      );
+    } catch {
+      // The older tokens can no longer change the password; they just stay marked unused.
+    }
+
+    return token;
   }
 
   async invalidateByUserId(userId: UserId, purpose: ActionTokenPurpose): Promise<boolean> {
@@ -174,14 +219,19 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
   }
 
   /**
-   * Sequential consume → password update → magic-link revocation, serialized with
-   * `createSuperseding` via the shared `pendingOps` queue for the same user+purpose.
+   * Consume → revoke magic links → write the password if this token is still the latest →
+   * retire older tokens.
    *
-   * Unlike the PostgreSQL implementation there is no distributed transaction: if the
-   * password write succeeds but magic-link revocation fails (or the process crashes between
-   * the two), the outcome is `revocation_failed` and the password change is NOT rolled back.
-   * The user's password is therefore already changed in this case. Use PostgreSQL if a fully
-   * durable, cross-process atomic transition is required.
+   * There is no multi-document transaction, so the steps are ordered to keep every failure
+   * safe. Links are revoked before the password is written, so no failure leaves a changed
+   * password with live links; a password write that fails after revocation only signs the
+   * user out of those links. If revocation or the password write fails, the token is put back
+   * so the user can retry. If putting it back also fails, or the process stops between steps,
+   * the token stays spent and the user must request a new one. The one case this ordering
+   * cannot settle is a password write the server applied but whose acknowledgement was lost.
+   *
+   * The password write carries the issue-number check (see the class comment), so a token
+   * superseded after it was consumed returns `already_used` and changes nothing.
    */
   async commitRecovery(input: {
     selector: string;
@@ -189,53 +239,105 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
     userId: UserId;
     passwordHash: string;
   }): Promise<RecoveryCommitOutcome> {
-    return this.chainOp(`${input.userId}:${input.purpose}`, async () => {
-      const now = new Date();
+    // Checked before anything is written, so a malformed id cannot spend the token.
+    const userObjectId = MongoActionTokenRepo.parseUserId(input.userId);
+    if (!userObjectId) return { ok: false, reason: "password_update_failed" };
 
-      // Consume the token.
-      const consumeResult = await this.collection.updateOne(
+    const now = new Date();
+
+    let token: IMongoActionTokenDoc | null;
+    try {
+      token = await this.collection.findOneAndUpdate(
         {
           selector: input.selector,
           purpose: input.purpose,
           used_at: null,
           expires_at: { $gt: now }
         },
-        { $set: { used_at: now, updated_at: now } }
+        { $set: { used_at: now, updated_at: now } },
+        { returnDocument: "before" }
       );
-      if (consumeResult.modifiedCount === 0) {
-        return { ok: false, reason: "already_used" } as RecoveryCommitOutcome;
-      }
+    } catch {
+      return { ok: false, reason: "password_update_failed" };
+    }
+    if (!token) return { ok: false, reason: "already_used" };
 
-      // Update the user's password.
-      let userObjectId: ObjectId;
+    const restore = () => this.restoreToken(input.selector, input.purpose, now);
+
+    if (this.mlCollection) {
       try {
-        userObjectId = new ObjectId(input.userId);
+        await this.mlCollection.updateMany(
+          { user_id: userObjectId, used_at: null },
+          { $set: { used_at: now, updated_at: now } }
+        );
       } catch {
-        return { ok: false, reason: "password_update_failed" } as RecoveryCommitOutcome;
+        await restore();
+        return { ok: false, reason: "revocation_failed" };
       }
-      const updateResult = await this.userCollection.updateOne(
-        { _id: userObjectId },
+    }
+
+    const seqField = MongoActionTokenRepo.seqField(input.purpose);
+    const stillLatest =
+      token.issue_seq === undefined
+        ? { [seqField]: { $exists: false } }
+        : { [seqField]: token.issue_seq };
+
+    try {
+      const updated = await this.userCollection.updateOne(
+        { _id: userObjectId, ...stillLatest } as Filter<IMongoUserDoc>,
         { $set: { password: input.passwordHash, updated_at: now } }
       );
-      if (updateResult.modifiedCount === 0) {
-        return { ok: false, reason: "password_update_failed" } as RecoveryCommitOutcome;
-      }
 
-      // Revoke magic links if a magic-link collection is configured.
-      if (this.mlCollection) {
-        try {
-          await this.mlCollection.updateMany(
-            { user_id: userObjectId, used_at: null },
-            { $set: { used_at: now, updated_at: now } }
-          );
-        } catch {
-          // Password is already written; report the failure so the caller can surface it.
-          return { ok: false, reason: "revocation_failed" } as RecoveryCommitOutcome;
-        }
-        return { ok: true, magicLinksInvalidated: true };
-      }
+      if (updated.matchedCount === 0) {
+        // Either the account is gone or a newer token was issued after this one was
+        // consumed. A superseded token stays spent: only the newer one may set a password.
+        const accountExists =
+          (await this.userCollection.countDocuments({ _id: userObjectId }, { limit: 1 })) > 0;
+        if (accountExists) return { ok: false, reason: "already_used" };
 
-      return { ok: true, magicLinksInvalidated: false };
-    });
+        await restore();
+        return { ok: false, reason: "password_update_failed" };
+      }
+    } catch {
+      await restore();
+      return { ok: false, reason: "password_update_failed" };
+    }
+
+    // Housekeeping: older tokens can no longer change the password anyway. A token issued
+    // after this confirmation has a higher number and is left alone.
+    try {
+      await this.collection.updateMany(
+        {
+          user_id: userObjectId,
+          purpose: input.purpose,
+          used_at: null,
+          ...MongoActionTokenRepo.issuedBefore(token.issue_seq)
+        },
+        { $set: { used_at: now, updated_at: now } }
+      );
+    } catch {
+      // Nothing to undo; the recovery itself succeeded.
+    }
+
+    return { ok: true, magicLinksInvalidated: this.mlCollection !== undefined };
+  }
+
+  /**
+   * Undo this call's consume so the user can retry. Matching the exact `used_at` it wrote
+   * means a token retired by anything else in the meantime is never revived.
+   */
+  private async restoreToken(
+    selector: string,
+    purpose: ActionTokenPurpose,
+    consumedAt: Date
+  ): Promise<void> {
+    try {
+      await this.collection.updateOne(
+        { selector, purpose, used_at: consumedAt },
+        { $set: { used_at: null, updated_at: new Date() } }
+      );
+    } catch {
+      // The token stays spent and the user requests a new one; the password was not changed.
+    }
   }
 }

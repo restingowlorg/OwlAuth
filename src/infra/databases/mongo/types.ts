@@ -18,6 +18,11 @@ export interface IMongoUserDoc {
   password: string;
   created_at?: Date; // optional timestamps
   updated_at?: Date;
+  /**
+   * Per-purpose counter of action tokens issued to this user, keyed by purpose. Written by
+   * the action token repository; absent until the user's first token is issued.
+   */
+  action_token_seq?: Partial<Record<string, number>>;
 }
 
 export interface IMongoActionTokenDoc {
@@ -30,6 +35,11 @@ export interface IMongoActionTokenDoc {
   used_at: Date | null;
   created_at: Date;
   updated_at: Date;
+  /**
+   * The user's `action_token_seq` value for this purpose when the token was issued. Only the
+   * token holding the latest number can change the password. Absent on tokens from `create()`.
+   */
+  issue_seq?: number;
 }
 
 export interface IMongoAccountSecurityDoc {

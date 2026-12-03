@@ -181,8 +181,9 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
    * new token cannot be issued (and therefore cannot be consumed and win a later password
    * write) while this transaction holds the lock.
    *
-   * On any failure the transaction rolls back completely — the token is not spent and the
-   * password is not changed — so the user can retry with the same token.
+   * On any failure the transaction rolls back completely — the token is not spent, the other
+   * tokens stay live and the password is not changed — so the user can retry with the same
+   * token.
    */
   async commitRecovery(input: {
     selector: string;
@@ -200,7 +201,7 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
     // Track progress so the catch block can return the right reason.
     // "setup" covers BEGIN and advisory-lock — no token write has occurred yet, so a throw
     // there is a transient infrastructure failure, not a spent-token signal.
-    let stage: "setup" | "consume" | "password" | "magic_links" = "setup";
+    let stage: "setup" | "consume" | "password" | "magic_links" | "commit" = "setup";
     try {
       await client.query("BEGIN");
       // Same advisory lock as createSuperseding — the two operations are now mutually
@@ -222,6 +223,15 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
         await client.query("ROLLBACK");
         return { ok: false, reason: "already_used" };
       }
+
+      // Retire the user's other outstanding tokens under the same lock, so a token issued
+      // after this commit releases the lock is never swept up by it.
+      await client.query(
+        `UPDATE ${this.getTable()}
+         SET used_at = NOW()
+         WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL`,
+        [input.userId, input.purpose]
+      );
 
       stage = "password";
       const updateResult = await client.query(
@@ -248,6 +258,8 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
         magicLinksInvalidated = true;
       }
 
+      // A failed COMMIT changes nothing either; it is not a revocation failure.
+      stage = "commit";
       await client.query("COMMIT");
       return { ok: true, magicLinksInvalidated };
     } catch {

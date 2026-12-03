@@ -2,7 +2,12 @@ import { randomUUID } from "crypto";
 import { Collection, MongoClient, ObjectId } from "mongodb";
 import { connectMongo } from "./db";
 import { MongoAdapter } from "./adapter";
-import { IMongoAccountSecurityDoc, IMongoActionTokenDoc, IMongoUserDoc } from "./types";
+import {
+  IMongoAccountSecurityDoc,
+  IMongoActionTokenDoc,
+  IMongoMagicLinkDoc,
+  IMongoUserDoc
+} from "./types";
 import { MongoUserRepo } from "../../../repositories/mongo/user.repo";
 import { MongoAccountSecurityRepo } from "../../../repositories/mongo/accountSecurity.repo";
 import { MongoActionTokenRepo } from "../../../repositories/mongo/actionToken.repo";
@@ -559,35 +564,238 @@ integrationDescribe("MongoDB adapter integration", () => {
       await expect(tokens.consume("new-sel", purpose)).resolves.toBe(true);
     });
 
-    // Regression: two concurrent request() calls. MongoDB's sequential implementation means
-    // the last writer wins rather than atomically serialising, but the consume() gate still
-    // limits each token to one password write. Full atomicity requires a replica set.
-    it("two concurrent createSuperseding calls leave at most one live token", async () => {
-      const tokens = new MongoActionTokenRepo(
-        await createActionTokenCollection(),
-        database.collection<IMongoUserDoc>(userCollectionName)
-      );
-      const userId = await createUser("concurrent_supersede_user");
-      const expiresAt = new Date(Date.now() + 60_000);
+    describe("coordination across repository instances", () => {
+      // Each repository instance stands in for a separate manager or process sharing the
+      // database. Nothing in memory is shared between them.
+      const expiresAt = () => new Date(Date.now() + 60_000);
+      const usersCollection = () => database.collection<IMongoUserDoc>(userCollectionName);
 
-      const [a, b] = await Promise.all([
-        tokens.createSuperseding({
+      async function storedPassword(userId: string): Promise<string | undefined> {
+        const doc = await usersCollection().findOne({ _id: new ObjectId(userId) });
+        return doc?.password;
+      }
+
+      /**
+       * Wraps a collection so one method waits for `release()` after signalling `reached`.
+       * Lets a test hold one step of a confirmation open while another instance acts.
+       */
+      function pauseOn<T extends object>(
+        target: T,
+        method: keyof T & string
+      ): { wrapped: T; reached: Promise<void>; release: () => void; arm: () => void } {
+        let armed = false;
+        let signalReached!: () => void;
+        const reached = new Promise<void>((resolve) => {
+          signalReached = resolve;
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+
+        const wrapped = new Proxy(target, {
+          get(obj, prop) {
+            const value: unknown = Reflect.get(obj, prop, obj);
+            if (typeof value !== "function") return value;
+            const bound = (value as (...args: unknown[]) => unknown).bind(obj);
+            if (prop !== method) return bound;
+            return async (...args: unknown[]) => {
+              if (armed) {
+                signalReached();
+                await gate;
+              }
+              return bound(...args);
+            };
+          }
+        });
+
+        return { wrapped, reached, release, arm: () => (armed = true) };
+      }
+
+      it("only one of two concurrent issuances can change the password", async () => {
+        const collection = await createActionTokenCollection();
+        const managerA = new MongoActionTokenRepo(collection, usersCollection());
+        const managerB = new MongoActionTokenRepo(collection, usersCollection());
+        const userId = await createUser("concurrent_issue_user");
+
+        const [a, b] = await Promise.all([
+          managerA.createSuperseding({
+            userId,
+            purpose,
+            selector: "sel-a",
+            tokenHash: "ha",
+            expiresAt: expiresAt()
+          }),
+          managerB.createSuperseding({
+            userId,
+            purpose,
+            selector: "sel-b",
+            tokenHash: "hb",
+            expiresAt: expiresAt()
+          })
+        ]);
+        expect(a).not.toBeNull();
+        expect(b).not.toBeNull();
+
+        const outcomes = [
+          await managerA.commitRecovery({
+            selector: "sel-a",
+            purpose,
+            userId,
+            passwordHash: "hash-a"
+          }),
+          await managerB.commitRecovery({
+            selector: "sel-b",
+            purpose,
+            userId,
+            passwordHash: "hash-b"
+          })
+        ];
+
+        expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
+        const winner = outcomes[0].ok ? "hash-a" : "hash-b";
+        await expect(storedPassword(userId)).resolves.toBe(winner);
+      });
+
+      // The race from review: confirmation A spends its token, a new token is issued and
+      // redeemed through another manager, then A's delayed password write lands.
+      it("refuses a delayed password write once a newer token has been issued", async () => {
+        const collection = await createActionTokenCollection();
+        const slowUsers = pauseOn(usersCollection(), "updateOne");
+        const managerA = new MongoActionTokenRepo(collection, slowUsers.wrapped);
+        const managerB = new MongoActionTokenRepo(collection, usersCollection());
+        const userId = await createUser("delayed_write_user");
+
+        await managerA.createSuperseding({
           userId,
           purpose,
           selector: "sel-a",
           tokenHash: "ha",
-          expiresAt
-        }),
-        tokens.createSuperseding({ userId, purpose, selector: "sel-b", tokenHash: "hb", expiresAt })
-      ]);
+          expiresAt: expiresAt()
+        });
 
-      expect(a).not.toBeNull();
-      expect(b).not.toBeNull();
+        slowUsers.arm();
+        const pendingA = managerA.commitRecovery({
+          selector: "sel-a",
+          purpose,
+          userId,
+          passwordHash: "hash-a"
+        });
+        await slowUsers.reached;
 
-      const liveA = await tokens.consume("sel-a", purpose);
-      const liveB = await tokens.consume("sel-b", purpose);
-      // Sequential implementation: the second writer supersedes the first, so exactly one survives.
-      expect([liveA, liveB].filter(Boolean)).toHaveLength(1);
+        await managerB.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel-b",
+          tokenHash: "hb",
+          expiresAt: expiresAt()
+        });
+        await expect(
+          managerB.commitRecovery({ selector: "sel-b", purpose, userId, passwordHash: "hash-b" })
+        ).resolves.toEqual({ ok: true, magicLinksInvalidated: false });
+
+        slowUsers.release();
+        await expect(pendingA).resolves.toEqual({ ok: false, reason: "already_used" });
+        await expect(storedPassword(userId)).resolves.toBe("hash-b");
+      });
+
+      it("does not retire a token issued while an earlier confirmation is finishing", async () => {
+        const slowTokens = pauseOn(await createActionTokenCollection(), "updateMany");
+        const managerA = new MongoActionTokenRepo(slowTokens.wrapped, usersCollection());
+        const managerB = new MongoActionTokenRepo(
+          database.collection<IMongoActionTokenDoc>(actionTokenCollectionName),
+          usersCollection()
+        );
+        const userId = await createUser("late_retire_user");
+
+        await managerA.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel-a",
+          tokenHash: "ha",
+          expiresAt: expiresAt()
+        });
+
+        // Hold A at its last step, retiring older tokens, after its password write.
+        slowTokens.arm();
+        const pendingA = managerA.commitRecovery({
+          selector: "sel-a",
+          purpose,
+          userId,
+          passwordHash: "hash-a"
+        });
+        await slowTokens.reached;
+
+        await managerB.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel-b",
+          tokenHash: "hb",
+          expiresAt: expiresAt()
+        });
+
+        slowTokens.release();
+        await expect(pendingA).resolves.toEqual({ ok: true, magicLinksInvalidated: false });
+
+        await expect(
+          managerB.commitRecovery({ selector: "sel-b", purpose, userId, passwordHash: "hash-b" })
+        ).resolves.toEqual({ ok: true, magicLinksInvalidated: false });
+        await expect(storedPassword(userId)).resolves.toBe("hash-b");
+      });
+
+      it("revokes links in a shared magic-link collection, and leaves everything on failure", async () => {
+        const collection = await createActionTokenCollection();
+        const magicLinks = database.collection<IMongoMagicLinkDoc>("magic_links");
+        const userId = await createUser("shared_links_user");
+        const now = new Date();
+        await magicLinks.insertOne({
+          user_id: new ObjectId(userId),
+          lookup_key: "existing-link",
+          token_hash: "h",
+          expires_at: expiresAt(),
+          used_at: null,
+          created_at: now,
+          updated_at: now
+        });
+
+        const failingLinks = new Proxy(magicLinks, {
+          get(obj, prop) {
+            if (prop === "updateMany") return () => Promise.reject(new Error("socket closed"));
+            const value: unknown = Reflect.get(obj, prop, obj);
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(obj)
+              : value;
+          }
+        });
+        const failing = new MongoActionTokenRepo(collection, usersCollection(), failingLinks);
+        const working = new MongoActionTokenRepo(collection, usersCollection(), magicLinks);
+
+        await working.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+        const commit = { selector: "sel", purpose, userId, passwordHash: "new-hash" };
+
+        await expect(failing.commitRecovery(commit)).resolves.toEqual({
+          ok: false,
+          reason: "revocation_failed"
+        });
+        await expect(storedPassword(userId)).resolves.toBe("hash");
+        expect((await magicLinks.findOne({ lookup_key: "existing-link" }))?.used_at).toBeNull();
+
+        // The token was put back, so the user can retry.
+        await expect(working.commitRecovery(commit)).resolves.toEqual({
+          ok: true,
+          magicLinksInvalidated: true
+        });
+        await expect(storedPassword(userId)).resolves.toBe("new-hash");
+        expect((await magicLinks.findOne({ lookup_key: "existing-link" }))?.used_at).toBeInstanceOf(
+          Date
+        );
+      });
     });
 
     // End to end through the public API: request, deliver, confirm, then log in with the
@@ -604,19 +812,26 @@ integrationDescribe("MongoDB adapter integration", () => {
       });
 
       const deliveries: RecoveryDelivery[] = [];
+      let delivered!: () => void;
+      const firstDelivery = new Promise<void>((resolve) => {
+        delivered = resolve;
+      });
       const auth = await createAuthManager({
         adapter: new MongoAdapter(connectOptions),
         authTypes: ["credentials", "recovery"],
-        recovery: { deliver: (delivery) => void deliveries.push(delivery) }
+        recovery: {
+          deliver: (delivery) => {
+            deliveries.push(delivery);
+            delivered();
+          }
+        }
       });
 
       try {
         const requested = await auth.recovery.request("pwreset@example.com");
         expect(requested.httpCode).toBe(202);
-        // Token issuance and delivery run in the background after request() returns.
-        // Wait long enough for the DB write and delivery callback to complete before
-        // asserting, so the connection is not closed by a failed assertion mid-flight.
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        // Issuance and delivery run in the background after request() returns.
+        await firstDelivery;
         expect(deliveries).toHaveLength(1);
 
         const unknown = await auth.recovery.request("nobody@example.com");
@@ -646,6 +861,64 @@ integrationDescribe("MongoDB adapter integration", () => {
         expect(stored.every((doc) => !doc.token_hash.includes(verifier))).toBe(true);
       } finally {
         await auth.disconnectDB();
+      }
+    });
+
+    it("lets only the newest token work across two managers sharing the database", async () => {
+      await createActionTokenCollection();
+
+      const crypto = new BcryptAdapter();
+      const users = new MongoUserRepo(database.collection<IMongoUserDoc>(userCollectionName));
+      await users.create({
+        email: "twomanagers@example.com",
+        username: "twomanagers",
+        passwordHash: await crypto.hashPassword("OriginalPassword!2026-unused")
+      });
+
+      const deliveries: RecoveryDelivery[] = [];
+      const waiters: Array<() => void> = [];
+      const nextDelivery = () =>
+        new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+      const deliver = (delivery: RecoveryDelivery) => {
+        deliveries.push(delivery);
+        waiters.shift()?.();
+      };
+
+      const managerA = await createAuthManager({
+        adapter: new MongoAdapter(connectOptions),
+        authTypes: ["credentials", "recovery"],
+        recovery: { deliver }
+      });
+      const managerB = await createAuthManager({
+        adapter: new MongoAdapter(connectOptions),
+        authTypes: ["credentials", "recovery"],
+        recovery: { deliver }
+      });
+
+      try {
+        let delivered = nextDelivery();
+        await managerA.recovery.request("twomanagers@example.com");
+        await delivered;
+        delivered = nextDelivery();
+        await managerB.recovery.request("twomanagers@example.com");
+        await delivered;
+        expect(deliveries).toHaveLength(2);
+
+        // The token from manager A was superseded by manager B's request.
+        const stale = await managerB.recovery.confirm(deliveries[0].token, `Rk9!-${randomUUID()}`);
+        expect(stale.httpCode).toBe(400);
+
+        const newPassword = `Rk9!-${randomUUID()}`;
+        const fresh = await managerA.recovery.confirm(deliveries[1].token, newPassword);
+        expect(fresh.success).toBe(true);
+
+        const login = await managerB.credentials.login("twomanagers@example.com", newPassword);
+        expect(login.success).toBe(true);
+      } finally {
+        await managerA.disconnectDB();
+        await managerB.disconnectDB();
       }
     });
   });

@@ -80,12 +80,20 @@ export type RecoveryDelivery = {
 export type RecoveryOptions = {
   /**
    * Called once per issued token, and only for an address that belongs to an account
-   * eligible to recover. Enqueue the message rather than sending it inline: OwlAuth awaits
-   * this call, so a slow send shows up as a timing difference between a known and an
-   * unknown address. A throw or rejection is contained and never changes the response.
+   * eligible to recover.
+   *
+   * It runs in the background: OwlAuth queues the token write and this call to start after
+   * `request()` has resolved, and does not wait for a returned promise. Whether your HTTP
+   * response has been written by then depends on your framework. A throw or rejection is
+   * contained, reported as a `PASSWORD_RECOVERY_FAILURE` audit event, and never changes the
+   * result; the callback's error itself is not logged, because it may contain the token.
+   * Enqueueing the message is still recommended, so a send that fails can be retried.
    */
   deliver: (delivery: RecoveryDelivery) => void | Promise<void>;
-  /** When set, `delivery.url` is this with `?token=…` appended. */
+  /**
+   * When set, `delivery.url` is this URL with its `token` query parameter set to the token.
+   * Other query parameters and any fragment are kept.
+   */
   baseUrl?: string;
   /** How long an issued token stays valid. Defaults to 15; must be between 5 and 60. */
   tokenTtlMinutes?: number;

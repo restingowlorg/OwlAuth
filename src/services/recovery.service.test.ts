@@ -47,9 +47,18 @@ const INVALID_TOKEN = {
   httpCode: 400
 };
 
-/** Flush all pending microtasks (multiple rounds to settle async chains). */
-async function flushMicrotasks(): Promise<void> {
+/** Let the work `request()` queues after its response run, and its async chain settle. */
+async function flushBackground(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
   for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+/** Block the thread, as a synchronous audit sink or delivery callback might. */
+function blockFor(ms: number): void {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    // busy-wait
+  }
 }
 
 describe("RecoveryService", () => {
@@ -161,7 +170,7 @@ describe("RecoveryService", () => {
 
       expect(result).toEqual(ACCEPTED);
       // The token write and delivery run in the background; flush before asserting.
-      await flushMicrotasks();
+      await flushBackground();
       expect(actionTokens.createSuperseding).toHaveBeenCalledWith(
         expect.objectContaining({
           userId: USER.id,
@@ -185,13 +194,13 @@ describe("RecoveryService", () => {
       await build().request(EMAIL);
       // The response is already returned; the DB write has not run yet.
       expect(actionTokens.createSuperseding).not.toHaveBeenCalled();
-      await flushMicrotasks();
+      await flushBackground();
       expect(actionTokens.createSuperseding).toHaveBeenCalled();
     });
 
     it("stores only the hash of the verifier, never the token itself", async () => {
       await build().request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       // The purpose is bound into the hashed material, so a row whose purpose column was
       // altered cannot verify.
@@ -204,7 +213,7 @@ describe("RecoveryService", () => {
 
     it("atomically supersedes outstanding tokens when issuing a new one", async () => {
       await build().request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       // createSuperseding does both invalidate and insert in one call, eliminating the
       // window where two concurrent requests could each leave a live token.
@@ -217,7 +226,7 @@ describe("RecoveryService", () => {
 
     it("builds a url from baseUrl when one is configured", async () => {
       await build({ baseUrl: "https://app.example/reset" }).request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       expect(deliver).toHaveBeenCalledWith(
         expect.objectContaining({ url: `https://app.example/reset?token=${TOKEN}` })
@@ -226,7 +235,7 @@ describe("RecoveryService", () => {
 
     it("preserves existing query parameters when setting the token", async () => {
       await build({ baseUrl: "https://app.example/reset?lang=en" }).request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       const { url } = deliver.mock.calls[0][0] as { url: string };
       const parsed = new URL(url);
@@ -236,7 +245,7 @@ describe("RecoveryService", () => {
 
     it("replaces an existing token parameter rather than duplicating it", async () => {
       await build({ baseUrl: "https://app.example/reset?token=old" }).request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       const { url } = deliver.mock.calls[0][0] as { url: string };
       const parsed = new URL(url);
@@ -246,7 +255,7 @@ describe("RecoveryService", () => {
 
     it("preserves a fragment in the baseUrl", async () => {
       await build({ baseUrl: "https://app.example/reset#step=2" }).request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       const { url } = deliver.mock.calls[0][0] as { url: string };
       expect(url).toContain("#step=2");
@@ -255,7 +264,7 @@ describe("RecoveryService", () => {
 
     it("omits the url when no baseUrl is configured", async () => {
       await build().request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       expect(deliver.mock.calls[0][0]).not.toHaveProperty("url");
     });
@@ -263,7 +272,7 @@ describe("RecoveryService", () => {
     it("honours a custom token lifetime", async () => {
       const before = Date.now();
       await build({ tokenTtlMinutes: 5 }).request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       const { expiresAt } = actionTokens.createSuperseding.mock.calls[0][0];
       const ttlMs = expiresAt.getTime() - before;
@@ -274,7 +283,7 @@ describe("RecoveryService", () => {
     it("defaults the token lifetime to 15 minutes", async () => {
       const before = Date.now();
       await build().request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       const { expiresAt } = actionTokens.createSuperseding.mock.calls[0][0];
       expect(expiresAt.getTime() - before).toBeLessThanOrEqual(15 * 60 * 1000 + 50);
@@ -288,9 +297,43 @@ describe("RecoveryService", () => {
         const result = await build().request(EMAIL);
 
         expect(result).toEqual(ACCEPTED);
-        expect(actionTokens.create).not.toHaveBeenCalled();
+        // The audit event, like every address-dependent step, runs after the response.
+        expect(logger.audit).not.toHaveBeenCalled();
+        await flushBackground();
+        expect(actionTokens.createSuperseding).not.toHaveBeenCalled();
         expect(deliver).not.toHaveBeenCalled();
         expect(auditedTypes()).toEqual(["PASSWORD_RECOVERY_FAILURE"]);
+      });
+
+      it("reports a failed lookup after the response", async () => {
+        users.findByEmail.mockRejectedValue(new Error("db down"));
+
+        await build().request(EMAIL);
+        expect(logger.error).not.toHaveBeenCalled();
+        await flushBackground();
+
+        expect(logger.error).toHaveBeenCalledWith(
+          "Recovery request exception",
+          expect.any(Error),
+          { email: EMAIL },
+          undefined
+        );
+        expect(auditedTypes()).toEqual(["PASSWORD_RECOVERY_FAILURE"]);
+      });
+
+      it("is not delayed by a slow synchronous audit sink on an unknown address", async () => {
+        users.findByEmail.mockResolvedValue(null);
+        logger.audit.mockImplementation(() => blockFor(400));
+
+        const startedAt = Date.now();
+        await build().request(EMAIL);
+        const elapsed = Date.now() - startedAt;
+
+        // Inline, the sink alone would take 400 ms. Deferred, the call returns at the floor.
+        expect(elapsed).toBeGreaterThanOrEqual(295);
+        expect(elapsed).toBeLessThan(380);
+        await flushBackground();
+        expect(logger.audit).toHaveBeenCalledTimes(1);
       });
 
       it("does comparable crypto work for an unknown address", async () => {
@@ -333,7 +376,7 @@ describe("RecoveryService", () => {
         actionTokens.createSuperseding.mockResolvedValue(null);
 
         await build().request(EMAIL);
-        await flushMicrotasks();
+        await flushBackground();
 
         expect(deliver).not.toHaveBeenCalled();
       });
@@ -370,7 +413,7 @@ describe("RecoveryService", () => {
 
           expect(result).toEqual(ACCEPTED);
           // The status check runs in background; flush before asserting no issuance.
-          await flushMicrotasks();
+          await flushBackground();
           expect(actionTokens.create).not.toHaveBeenCalled();
           expect(deliver).not.toHaveBeenCalled();
         }
@@ -380,14 +423,14 @@ describe("RecoveryService", () => {
         accountSecurity.findByUserId.mockResolvedValue(null);
 
         await build({}, { withAccountSecurity: true }).request(EMAIL);
-        await flushMicrotasks();
+        await flushBackground();
 
         expect(actionTokens.create).not.toHaveBeenCalled();
       });
 
       it("issues a token for an active account", async () => {
         await build({}, { withAccountSecurity: true }).request(EMAIL);
-        await flushMicrotasks();
+        await flushBackground();
 
         expect(deliver).toHaveBeenCalled();
       });
@@ -397,7 +440,7 @@ describe("RecoveryService", () => {
       deliver.mockRejectedValue(new Error("mailer down"));
 
       await build().request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       expect(auditedTypes()).toEqual(["PASSWORD_RECOVERY_REQUESTED", "PASSWORD_RECOVERY_FAILURE"]);
       expect(logger.error).toHaveBeenCalledWith(
@@ -413,7 +456,7 @@ describe("RecoveryService", () => {
       deliver.mockRejectedValue(secretInError);
 
       await build().request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       const errorArg = (logger.error.mock.calls[0] as unknown[])[1] as Error;
       expect(errorArg.message).not.toContain(VERIFIER);
@@ -433,9 +476,44 @@ describe("RecoveryService", () => {
       expect(elapsed).toBeLessThan(450);
     });
 
+    it("returns at the minimum floor with a delivery callback that never settles", async () => {
+      deliver.mockImplementation(() => new Promise<void>(() => {}));
+
+      const startedAt = Date.now();
+      await build().request(EMAIL);
+
+      expect(Date.now() - startedAt).toBeLessThan(450);
+    });
+
+    it("returns at the minimum floor with a slow synchronous delivery callback", async () => {
+      deliver.mockImplementation(() => {
+        blockFor(400);
+        return Promise.resolve();
+      });
+
+      const startedAt = Date.now();
+      await build().request(EMAIL);
+      const elapsed = Date.now() - startedAt;
+
+      expect(elapsed).toBeGreaterThanOrEqual(295);
+      expect(elapsed).toBeLessThan(380);
+      await flushBackground();
+      expect(deliver).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns at the minimum floor with a slow synchronous audit sink", async () => {
+      logger.audit.mockImplementation(() => blockFor(400));
+
+      const startedAt = Date.now();
+      await build().request(EMAIL);
+
+      expect(Date.now() - startedAt).toBeLessThan(380);
+      await flushBackground();
+    });
+
     it("keeps the token out of every audit event", async () => {
       await build({ baseUrl: "https://app.example/reset" }).request(EMAIL);
-      await flushMicrotasks();
+      await flushBackground();
 
       expect(auditedEvents()).not.toContain(VERIFIER);
       expect(auditedEvents()).not.toContain(SELECTOR);
@@ -490,10 +568,12 @@ describe("RecoveryService", () => {
       expect(users.updatePassword).not.toHaveBeenCalled();
     });
 
-    it("retires the user's remaining recovery tokens after commitRecovery succeeds", async () => {
+    // Retiring the other tokens happens inside commitRecovery, under its lock. A separate call
+    // afterwards could sweep up a token the user requested after the commit.
+    it("leaves retiring the remaining tokens to commitRecovery", async () => {
       await build().confirm(TOKEN, NEW_PASSWORD);
 
-      expect(actionTokens.invalidateByUserId).toHaveBeenCalledWith(USER.id, "password_recovery");
+      expect(actionTokens.invalidateByUserId).not.toHaveBeenCalled();
     });
 
     it("reports magicLinksInvalidated false when the shared store reports none revoked", async () => {
@@ -513,9 +593,13 @@ describe("RecoveryService", () => {
 
       const result = await build().confirm(TOKEN, NEW_PASSWORD);
 
-      expect(result.success).toBe(false);
-      expect(result.httpCode).toBe(500);
-      expect(auditedTypes()).toContain("PASSWORD_RECOVERY_FAILURE");
+      expect(result).toMatchObject({
+        success: false,
+        message:
+          "Could not revoke active sessions, so the password was not changed. Please try again.",
+        httpCode: 500
+      });
+      expect(auditedTypes()).toEqual(["PASSWORD_RECOVERY_FAILURE"]);
     });
 
     it("succeeds when commitRecovery reports no magic links were invalidated", async () => {

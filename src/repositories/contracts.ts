@@ -60,14 +60,17 @@ export type ActionToken = {
 
 /**
  * Result of a full recovery commit that spans the action token, user password, and magic
- * links tables. `ok: true` means every write succeeded; `ok: false` with the specific
- * `reason` lets the service produce the right error response:
+ * links tables. `ok: true` means every write succeeded. Every `ok: false` outcome means the
+ * password was NOT changed, on every adapter, so the service can answer each one the same
+ * way whichever store is behind it:
  *
- * - `already_used`           — the token was already spent; no write succeeded
- * - `password_update_failed` — the token was consumed but the password row was not updated
- * - `revocation_failed`      — PostgreSQL: the whole transaction rolled back (password NOT
- *                              changed, token NOT spent, can retry); MongoDB: password was
- *                              changed but magic-link revocation failed (see impl note)
+ * - `already_used`           — the token was already spent or has expired
+ * - `password_update_failed` — the password could not be written
+ * - `revocation_failed`      — the user's magic links could not be revoked, so the password
+ *                              was deliberately left unchanged
+ *
+ * For the two failure reasons the token is left usable where the adapter can guarantee it,
+ * so the user can retry; see each implementation for its guarantee.
  */
 export type RecoveryCommitOutcome =
   | { ok: true; magicLinksInvalidated: boolean }
@@ -100,15 +103,16 @@ export interface ActionTokenRepository {
   consume(selector: string, purpose: ActionTokenPurpose): Promise<boolean>;
 
   /**
-   * Atomically invalidate the user's existing tokens of `purpose` and insert the new one.
+   * Issue a new token of `purpose` for the user, superseding every earlier one: after this
+   * returns, only the new token can be redeemed through `commitRecovery`.
    *
-   * Combining both writes prevents the race where two concurrent `request()` calls each
-   * invalidate first and then each insert a live token, leaving two tokens active. The
-   * PostgreSQL implementation wraps both writes in a transaction; the MongoDB implementation
-   * is sequential and carries a narrow residual window on standalone deployments that do not
-   * support multi-document transactions.
+   * PostgreSQL retires the earlier tokens and inserts the new one in one transaction, under a
+   * per-user advisory lock. MongoDB gives each token the next number from a per-user counter
+   * held on the user document, and `commitRecovery` accepts only the token holding the latest
+   * number. That rule holds across processes and repository instances, even if two concurrent
+   * issuances both leave a token marked unused.
    *
-   * Returns `null` if either write fails, so the service can bail out cleanly.
+   * Returns `null` if the token could not be stored, so the service can bail out cleanly.
    */
   createSuperseding(input: {
     userId: UserId;
@@ -122,18 +126,24 @@ export interface ActionTokenRepository {
   invalidateByUserId(userId: UserId, purpose: ActionTokenPurpose): Promise<boolean>;
 
   /**
-   * Atomically consume the token, update the user's password, and revoke their magic links.
+   * Atomically consume the token, revoke the user's magic links, update their password, and
+   * retire their other outstanding tokens of the same purpose.
    *
-   * PostgreSQL: all three writes run inside one transaction that also takes the same advisory
+   * PostgreSQL: every write runs inside one transaction that also takes the same advisory
    * lock used by `createSuperseding`. This serializes confirmations with new issuances for the
    * same user+purpose, closing the window where a new token could be issued and a second
    * confirmation land after the first one consumes its token but before it saves the password.
    * If any step fails the transaction rolls back: the token is NOT spent and the password is
    * NOT changed, so the user can retry.
    *
-   * MongoDB: operations are sequential and use the same in-process serialization queue as
-   * `createSuperseding`, but the residual cross-process window noted there applies here too;
-   * prefer PostgreSQL for a cross-process guarantee.
+   * MongoDB: the password write is conditional on the token still holding the user's latest
+   * issue number, checked in the same single-document update. A token issued after this one
+   * was consumed therefore makes this call fail with `already_used` instead of letting both
+   * confirmations write a password. That holds across processes and repository instances.
+   * Magic links are revoked before the password is written, so no failure can leave a
+   * changed password with live links. If revocation or the password write fails for any
+   * other reason, the token is put back so the user can retry. Only tokens issued before this
+   * one are retired, so a token requested after this confirmation stays usable.
    *
    * `magicLinksInvalidated` in the success outcome is true when a magic-link store is
    * configured and the revocation query ran without error (even if zero rows were affected).

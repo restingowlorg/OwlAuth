@@ -1,6 +1,10 @@
 import { Collection, ObjectId } from "mongodb";
 import { MongoActionTokenRepo } from "./actionToken.repo";
-import { IMongoActionTokenDoc, IMongoUserDoc } from "../../infra/databases/mongo/types";
+import {
+  IMongoActionTokenDoc,
+  IMongoMagicLinkDoc,
+  IMongoUserDoc
+} from "../../infra/databases/mongo/types";
 
 type Filter = Partial<Record<keyof IMongoActionTokenDoc, unknown>>;
 type Update = { $set: Partial<IMongoActionTokenDoc> };
@@ -10,16 +14,27 @@ describe("MongoActionTokenRepo", () => {
   const findOne = jest.fn<Promise<unknown>, [Filter]>();
   const updateOne = jest.fn<Promise<unknown>, [Filter, Update]>();
   const updateMany = jest.fn<Promise<unknown>, [Filter, Update]>();
+  const findOneAndUpdate = jest.fn<Promise<unknown>, [Filter, Update, unknown]>();
 
   const collection = {
     insertOne,
     findOne,
     updateOne,
-    updateMany
+    updateMany,
+    findOneAndUpdate
   } as unknown as Collection<IMongoActionTokenDoc>;
 
-  // userCollection and mlCollection are only needed for commitRecovery; pass stubs here.
-  const repo = new MongoActionTokenRepo(collection, {} as unknown as Collection<IMongoUserDoc>);
+  const userFindOneAndUpdate = jest.fn<Promise<unknown>, [unknown, unknown, unknown]>();
+  const userUpdateOne = jest.fn<Promise<unknown>, [Record<string, unknown>, unknown]>();
+  const userCountDocuments = jest.fn<Promise<number>, [unknown, unknown]>();
+
+  const userCollection = {
+    findOneAndUpdate: userFindOneAndUpdate,
+    updateOne: userUpdateOne,
+    countDocuments: userCountDocuments
+  } as unknown as Collection<IMongoUserDoc>;
+
+  const repo = new MongoActionTokenRepo(collection, userCollection);
 
   const userId = new ObjectId().toHexString();
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
@@ -170,38 +185,285 @@ describe("MongoActionTokenRepo", () => {
   });
 
   describe("createSuperseding", () => {
-    it("invalidates existing tokens then inserts the new one", async () => {
-      const insertedId = new ObjectId();
+    beforeEach(() => {
+      userFindOneAndUpdate.mockResolvedValue({
+        _id: new ObjectId(userId),
+        action_token_seq: { password_recovery: 4 }
+      });
+      insertOne.mockResolvedValue({ acknowledged: true, insertedId: new ObjectId() });
       updateMany.mockResolvedValue({ acknowledged: true, modifiedCount: 1 });
-      insertOne.mockResolvedValue({ acknowledged: true, insertedId });
-
-      const result = await repo.createSuperseding(input);
-
-      const [filter, update] = updateMany.mock.calls[0];
-      expect((filter as { used_at: unknown }).used_at).toBeNull();
-      expect((filter as { user_id: unknown }).user_id).toBeInstanceOf(ObjectId);
-      expect((update as { $set: { used_at: unknown } }).$set.used_at).toBeInstanceOf(Date);
-      expect(insertOne).toHaveBeenCalled();
-      expect(result).toEqual(expect.objectContaining({ selector: "sel", tokenHash: "hash" }));
     });
 
-    it("returns null when the updateMany throws", async () => {
-      updateMany.mockRejectedValue(new Error("socket closed"));
+    it("takes the next issue number, inserts the token with it, then retires older tokens", async () => {
+      const result = await repo.createSuperseding(input);
+
+      expect(result).toEqual(expect.objectContaining({ selector: "sel", tokenHash: "hash" }));
+
+      const [counterFilter, counterUpdate, counterOptions] = userFindOneAndUpdate.mock.calls[0];
+      expect(counterFilter).toEqual({ _id: new ObjectId(userId) });
+      expect(counterUpdate).toEqual({ $inc: { "action_token_seq.password_recovery": 1 } });
+      expect(counterOptions).toEqual(expect.objectContaining({ returnDocument: "after" }));
+
+      expect(insertOne.mock.calls[0][0].issue_seq).toBe(4);
+
+      expect(userFindOneAndUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+        insertOne.mock.invocationCallOrder[0]
+      );
+      expect(insertOne.mock.invocationCallOrder[0]).toBeLessThan(
+        updateMany.mock.invocationCallOrder[0]
+      );
+      // Only tokens numbered below the new one, so a concurrent, newer issuance survives.
+      expect(updateMany.mock.calls[0][0]).toEqual({
+        user_id: new ObjectId(userId),
+        purpose: "password_recovery",
+        used_at: null,
+        $or: [{ issue_seq: { $lt: 4 } }, { issue_seq: { $exists: false } }]
+      });
+    });
+
+    it("returns null when the account does not exist", async () => {
+      userFindOneAndUpdate.mockResolvedValueOnce(null);
 
       await expect(repo.createSuperseding(input)).resolves.toBeNull();
+      expect(insertOne).not.toHaveBeenCalled();
+    });
+
+    it("returns null when taking the issue number fails", async () => {
+      userFindOneAndUpdate.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(repo.createSuperseding(input)).resolves.toBeNull();
+      expect(insertOne).not.toHaveBeenCalled();
     });
 
     it("returns null when the insert fails", async () => {
-      updateMany.mockResolvedValue({ acknowledged: true, modifiedCount: 0 });
-      insertOne.mockResolvedValue({ acknowledged: false, insertedId: new ObjectId() });
+      insertOne.mockResolvedValueOnce({ acknowledged: false, insertedId: new ObjectId() });
 
       await expect(repo.createSuperseding(input)).resolves.toBeNull();
+    });
+
+    it("still returns the token when retiring older ones fails", async () => {
+      updateMany.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(repo.createSuperseding(input)).resolves.toEqual(
+        expect.objectContaining({ selector: "sel" })
+      );
     });
 
     it("returns null for a malformed user id", async () => {
       await expect(
         repo.createSuperseding({ ...input, userId: "not-an-object-id" })
       ).resolves.toBeNull();
+      expect(userFindOneAndUpdate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("commitRecovery", () => {
+    const magicLinkUpdateMany = jest.fn<Promise<unknown>, [unknown, unknown]>();
+
+    const recoveryRepo = new MongoActionTokenRepo(collection, userCollection, {
+      updateMany: magicLinkUpdateMany
+    } as unknown as Collection<IMongoMagicLinkDoc>);
+
+    const commitInput = {
+      selector: "sel",
+      purpose: "password_recovery" as const,
+      userId,
+      passwordHash: "new-hash"
+    };
+
+    /** The token as stored before the consume, issued as the user's 3rd recovery token. */
+    const storedToken = {
+      _id: new ObjectId(),
+      user_id: new ObjectId(userId),
+      purpose: "password_recovery",
+      selector: "sel",
+      token_hash: "hash",
+      expires_at: expiresAt,
+      used_at: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+      issue_seq: 3
+    };
+
+    beforeEach(() => {
+      findOneAndUpdate.mockResolvedValue(storedToken);
+      updateOne.mockResolvedValue({ modifiedCount: 1 });
+      updateMany.mockResolvedValue({ acknowledged: true, modifiedCount: 0 });
+      userUpdateOne.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
+      userCountDocuments.mockResolvedValue(1);
+      magicLinkUpdateMany.mockResolvedValue({ acknowledged: true, modifiedCount: 1 });
+    });
+
+    /** The `used_at` the consume wrote, which a restore must match exactly. */
+    function consumedAt(): unknown {
+      return findOneAndUpdate.mock.calls[0][1].$set.used_at;
+    }
+
+    it("consumes the token with one conditional write", async () => {
+      await recoveryRepo.commitRecovery(commitInput);
+
+      const [filter, update] = findOneAndUpdate.mock.calls[0];
+      expect(filter).toEqual({
+        selector: "sel",
+        purpose: "password_recovery",
+        used_at: null,
+        expires_at: { $gt: expect.any(Date) as Date }
+      });
+      expect(update.$set.used_at).toBeInstanceOf(Date);
+    });
+
+    it("writes the password only while the token is still the latest issued", async () => {
+      await recoveryRepo.commitRecovery(commitInput);
+
+      expect(userUpdateOne.mock.calls[0][0]).toEqual({
+        _id: new ObjectId(userId),
+        "action_token_seq.password_recovery": 3
+      });
+    });
+
+    it("revokes magic links before writing the password, then retires older tokens", async () => {
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: true,
+        magicLinksInvalidated: true
+      });
+
+      expect(magicLinkUpdateMany.mock.invocationCallOrder[0]).toBeLessThan(
+        userUpdateOne.mock.invocationCallOrder[0]
+      );
+      expect(userUpdateOne.mock.invocationCallOrder[0]).toBeLessThan(
+        updateMany.mock.invocationCallOrder[0]
+      );
+      // A token issued after this one (a higher number) is left alone.
+      expect(updateMany.mock.calls[0][0]).toEqual({
+        user_id: new ObjectId(userId),
+        purpose: "password_recovery",
+        used_at: null,
+        $or: [{ issue_seq: { $lt: 3 } }, { issue_seq: { $exists: false } }]
+      });
+      // Nothing was put back.
+      expect(updateOne).not.toHaveBeenCalled();
+    });
+
+    it("requires a user with no issue counter for a token stored without a number", async () => {
+      findOneAndUpdate.mockResolvedValueOnce({ ...storedToken, issue_seq: undefined });
+
+      await recoveryRepo.commitRecovery(commitInput);
+
+      expect(userUpdateOne.mock.calls[0][0]).toEqual({
+        _id: new ObjectId(userId),
+        "action_token_seq.password_recovery": { $exists: false }
+      });
+    });
+
+    it("reports no revoked links when no magic-link collection is configured", async () => {
+      const withoutMagicLinks = new MongoActionTokenRepo(collection, userCollection);
+
+      await expect(withoutMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: true,
+        magicLinksInvalidated: false
+      });
+    });
+
+    it("reports already_used without touching links or the password", async () => {
+      findOneAndUpdate.mockResolvedValueOnce(null);
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "already_used"
+      });
+      expect(magicLinkUpdateMany).not.toHaveBeenCalled();
+      expect(userUpdateOne).not.toHaveBeenCalled();
+    });
+
+    it("reports a failed consume as retryable without touching anything else", async () => {
+      findOneAndUpdate.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+      expect(magicLinkUpdateMany).not.toHaveBeenCalled();
+      expect(userUpdateOne).not.toHaveBeenCalled();
+    });
+
+    it("refuses a token superseded after it was consumed, and keeps it spent", async () => {
+      // The account exists, but its counter has moved past this token's number.
+      userUpdateOne.mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0 });
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "already_used"
+      });
+      expect(userCountDocuments).toHaveBeenCalledWith({ _id: new ObjectId(userId) }, { limit: 1 });
+      expect(updateOne).not.toHaveBeenCalled();
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it("puts the token back and leaves the password alone when revocation fails", async () => {
+      magicLinkUpdateMany.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "revocation_failed"
+      });
+      expect(userUpdateOne).not.toHaveBeenCalled();
+
+      const [restoreFilter, restoreUpdate] = updateOne.mock.calls[0];
+      expect(restoreFilter).toEqual({
+        selector: "sel",
+        purpose: "password_recovery",
+        used_at: consumedAt()
+      });
+      expect(restoreUpdate.$set.used_at).toBeNull();
+    });
+
+    it("puts the token back when the account no longer exists", async () => {
+      userUpdateOne.mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0 });
+      userCountDocuments.mockResolvedValueOnce(0);
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+      expect(updateOne).toHaveBeenCalledTimes(1);
+      expect(updateOne.mock.calls[0][1].$set.used_at).toBeNull();
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it("puts the token back when the password write throws", async () => {
+      userUpdateOne.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+      expect(updateOne.mock.calls[0][1].$set.used_at).toBeNull();
+    });
+
+    it("still reports the failure when putting the token back fails", async () => {
+      userUpdateOne.mockRejectedValueOnce(new Error("socket closed"));
+      updateOne.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+    });
+
+    it("spends nothing for a malformed user id", async () => {
+      await expect(
+        recoveryRepo.commitRecovery({ ...commitInput, userId: "not-an-object-id" })
+      ).resolves.toEqual({ ok: false, reason: "password_update_failed" });
+      expect(findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it("succeeds even when retiring older tokens fails", async () => {
+      updateMany.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: true,
+        magicLinksInvalidated: true
+      });
     });
   });
 });

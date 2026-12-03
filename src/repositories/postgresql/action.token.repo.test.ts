@@ -198,4 +198,155 @@ describe("PostgresActionTokenRepository", () => {
       expect(result).toBeNull();
     });
   });
+
+  describe("commitRecovery", () => {
+    const repoWithMagicLinks = new PostgresActionTokenRepository(
+      "auth",
+      "action_tokens",
+      pool,
+      "auth",
+      "users",
+      "auth",
+      "magic_links"
+    );
+
+    const commitInput = {
+      selector: "sel",
+      purpose: "password_recovery" as const,
+      userId: "42",
+      passwordHash: "new-hash"
+    };
+
+    function sqls(): string[] {
+      return clientQuery.mock.calls.map(([sql]) => sql.replace(/\s+/g, " ").trim());
+    }
+
+    it("runs every write inside one locked transaction", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
+        .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockResolvedValueOnce({ rowCount: 2 }) // magic links
+        .mockResolvedValueOnce(undefined); // COMMIT
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: true,
+        magicLinksInvalidated: true
+      });
+
+      const statements = sqls();
+      expect(statements[0]).toBe("BEGIN");
+      expect(statements[1]).toMatch(/pg_advisory_xact_lock/);
+      expect(statements[2]).toMatch(/WHERE selector = \$1 .* expires_at > NOW\(\)/);
+      expect(statements[3]).toMatch(/WHERE user_id = \$1 AND purpose = \$2 AND used_at IS NULL/);
+      expect(statements[4]).toMatch(/"auth"\."users" SET password = \$1/);
+      expect(statements[5]).toMatch(/"auth"\."magic_links"/);
+      expect(statements[6]).toBe("COMMIT");
+      expect(clientRelease).toHaveBeenCalled();
+    });
+
+    it("reports no revoked links when no magic-link table is configured", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
+        .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockResolvedValueOnce(undefined); // COMMIT
+
+      await expect(repo.commitRecovery(commitInput)).resolves.toEqual({
+        ok: true,
+        magicLinksInvalidated: false
+      });
+      expect(sqls().some((sql) => sql.includes("magic_links"))).toBe(false);
+    });
+
+    it("rolls back and reports already_used when the token cannot be consumed", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 0 }); // consume
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "already_used"
+      });
+      expect(sqls()).toContain("ROLLBACK");
+      expect(sqls().some((sql) => sql.includes("SET password"))).toBe(false);
+    });
+
+    it("rolls back the consume when the account row is missing", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
+        .mockResolvedValueOnce({ rowCount: 0 }); // password
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+      expect(sqls()).toContain("ROLLBACK");
+      expect(sqls()).not.toContain("COMMIT");
+    });
+
+    it("rolls back the password write when magic-link revocation fails", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
+        .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockRejectedValueOnce(new Error("relation magic_links does not exist"));
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "revocation_failed"
+      });
+      expect(sqls()).toContain("ROLLBACK");
+      expect(sqls()).not.toContain("COMMIT");
+      expect(clientRelease).toHaveBeenCalled();
+    });
+
+    it("reports a failed COMMIT as a server error, not a revocation failure", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
+        .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockResolvedValueOnce({ rowCount: 1 }) // magic links
+        .mockRejectedValueOnce(new Error("connection terminated")); // COMMIT
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+    });
+
+    // A failure before the consume says nothing about the token, so it must not be reported
+    // as spent: that would answer a valid token with the invalid-token response.
+    it("reports a failure to take the lock as a server error, not a spent token", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockRejectedValueOnce(new Error("lock timeout"));
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+    });
+
+    it("reports a server error when no connection is available", async () => {
+      connect.mockRejectedValueOnce(new Error("pool exhausted"));
+
+      await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "password_update_failed"
+      });
+    });
+  });
 });
