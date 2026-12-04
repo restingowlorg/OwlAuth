@@ -11,6 +11,7 @@ import {
 import { MongoUserRepo } from "../../../repositories/mongo/user.repo";
 import { MongoAccountSecurityRepo } from "../../../repositories/mongo/accountSecurity.repo";
 import { MongoActionTokenRepo } from "../../../repositories/mongo/actionToken.repo";
+import { MongoMagicLinkRepo } from "../../../repositories/mongo/magicLink.repo";
 import { ActionTokenPurpose, DuplicateUserError } from "../../../repositories/contracts";
 import { createAuthManager } from "../../../core/auth.manager";
 import { RecoveryDelivery } from "../../../core/types";
@@ -795,6 +796,101 @@ integrationDescribe("MongoDB adapter integration", () => {
         expect((await magicLinks.findOne({ lookup_key: "existing-link" }))?.used_at).toBeInstanceOf(
           Date
         );
+      });
+
+      // The race from review: a login manager issues a link after recovery's revocation sweep
+      // but before its password write.
+      it("refuses a magic link issued while the password write is pending", async () => {
+        const collection = await createActionTokenCollection();
+        const magicLinks = database.collection<IMongoMagicLinkDoc>("magic_links");
+        const slowUsers = pauseOn(usersCollection(), "updateOne");
+        const recovery = new MongoActionTokenRepo(collection, slowUsers.wrapped, magicLinks);
+        const loginLinks = new MongoMagicLinkRepo(magicLinks, usersCollection());
+        const userId = await createUser("link_during_recovery_user");
+
+        await recovery.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+
+        slowUsers.arm();
+        const pending = recovery.commitRecovery({
+          selector: "sel",
+          purpose,
+          userId,
+          passwordHash: "new-hash"
+        });
+        await slowUsers.reached;
+
+        await loginLinks.create({
+          userId,
+          lookupKey: "issued-mid-recovery",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+
+        slowUsers.release();
+        await expect(pending).resolves.toEqual({ ok: true, magicLinksInvalidated: true });
+
+        // The sweep ran before the link existed, so only the epoch stops it.
+        expect(
+          (await magicLinks.findOne({ lookup_key: "issued-mid-recovery" }))?.used_at
+        ).toBeNull();
+        expect((await loginLinks.findByLookupKey("issued-mid-recovery"))?.usedAt).toBeInstanceOf(
+          Date
+        );
+        await expect(loginLinks.consume("issued-mid-recovery")).resolves.toBe(false);
+
+        // A link issued after the password changed works.
+        await loginLinks.create({
+          userId,
+          lookupKey: "issued-after-recovery",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+        expect((await loginLinks.findByLookupKey("issued-after-recovery"))?.usedAt).toBeNull();
+        await expect(loginLinks.consume("issued-after-recovery")).resolves.toBe(true);
+      });
+
+      // The insert itself can be delayed past the whole recovery; the epoch it read still
+      // marks it as issued before the password changed.
+      it("refuses a magic link whose insert lands after recovery completes", async () => {
+        const collection = await createActionTokenCollection();
+        const magicLinks = database.collection<IMongoMagicLinkDoc>("magic_links");
+        const slowLinks = pauseOn(magicLinks, "insertOne");
+        const recovery = new MongoActionTokenRepo(collection, usersCollection(), magicLinks);
+        const loginLinks = new MongoMagicLinkRepo(slowLinks.wrapped, usersCollection());
+        const userId = await createUser("delayed_link_insert_user");
+
+        await recovery.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+
+        slowLinks.arm();
+        const pendingLink = loginLinks.create({
+          userId,
+          lookupKey: "delayed-insert",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+        await slowLinks.reached;
+
+        await expect(
+          recovery.commitRecovery({ selector: "sel", purpose, userId, passwordHash: "new-hash" })
+        ).resolves.toEqual({ ok: true, magicLinksInvalidated: true });
+
+        slowLinks.release();
+        await pendingLink;
+
+        expect((await loginLinks.findByLookupKey("delayed-insert"))?.usedAt).toBeInstanceOf(Date);
+        await expect(loginLinks.consume("delayed-insert")).resolves.toBe(false);
       });
     });
 

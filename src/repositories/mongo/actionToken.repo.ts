@@ -225,10 +225,18 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
    * There is no multi-document transaction, so the steps are ordered to keep every failure
    * safe. Links are revoked before the password is written, so no failure leaves a changed
    * password with live links; a password write that fails after revocation only signs the
-   * user out of those links. If revocation or the password write fails, the token is put back
-   * so the user can retry. If putting it back also fails, or the process stops between steps,
-   * the token stays spent and the user must request a new one. The one case this ordering
-   * cannot settle is a password write the server applied but whose acknowledgement was lost.
+   * user out of those links.
+   *
+   * A link inserted after that revocation sweep but before the password write is covered by
+   * the epoch: the password write also increments `magic_link_epoch` on the user document in
+   * the same atomic update, and `MongoMagicLinkRepo` refuses any link issued under an earlier
+   * epoch. The password and the link cut-off therefore change together.
+   *
+   * Restoring the token is best-effort. If revocation or the password write fails, the token
+   * is put back so the user can retry. If putting it back also fails, or the process stops
+   * between steps, the token stays spent and the user must request a new one. The one case
+   * this ordering cannot settle is a password write the server applied but whose
+   * acknowledgement was lost.
    *
    * The password write carries the issue-number check (see the class comment), so a token
    * superseded after it was consumed returns `already_used` and changes nothing.
@@ -285,7 +293,10 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
     try {
       const updated = await this.userCollection.updateOne(
         { _id: userObjectId, ...stillLatest } as Filter<IMongoUserDoc>,
-        { $set: { password: input.passwordHash, updated_at: now } }
+        {
+          $set: { password: input.passwordHash, updated_at: now },
+          $inc: { magic_link_epoch: 1 }
+        } as UpdateFilter<IMongoUserDoc>
       );
 
       if (updated.matchedCount === 0) {

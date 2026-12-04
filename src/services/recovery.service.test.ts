@@ -596,10 +596,13 @@ describe("RecoveryService", () => {
       expect(result).toMatchObject({
         success: false,
         message:
-          "Could not revoke active sessions, so the password was not changed. Please try again.",
+          "Could not revoke existing magic links, so the password was not changed. Please try again.",
         httpCode: 500
       });
       expect(auditedTypes()).toEqual(["PASSWORD_RECOVERY_FAILURE"]);
+      expect(logger.audit).toHaveBeenCalledWith(
+        expect.objectContaining({ metadata: { reason: "Magic links could not be revoked" } })
+      );
     });
 
     it("succeeds when commitRecovery reports no magic links were invalidated", async () => {

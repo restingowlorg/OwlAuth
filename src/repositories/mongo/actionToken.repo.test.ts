@@ -321,6 +321,16 @@ describe("MongoActionTokenRepo", () => {
       });
     });
 
+    it("advances the magic-link epoch in the same update that writes the password", async () => {
+      await recoveryRepo.commitRecovery(commitInput);
+
+      expect(userUpdateOne).toHaveBeenCalledTimes(1);
+      expect(userUpdateOne.mock.calls[0][1]).toEqual({
+        $set: { password: "new-hash", updated_at: expect.any(Date) as Date },
+        $inc: { magic_link_epoch: 1 }
+      });
+    });
+
     it("revokes magic links before writing the password, then retires older tokens", async () => {
       await expect(recoveryRepo.commitRecovery(commitInput)).resolves.toEqual({
         ok: true,

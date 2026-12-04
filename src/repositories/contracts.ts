@@ -134,16 +134,19 @@ export interface ActionTokenRepository {
    * same user+purpose, closing the window where a new token could be issued and a second
    * confirmation land after the first one consumes its token but before it saves the password.
    * If any step fails the transaction rolls back: the token is NOT spent and the password is
-   * NOT changed, so the user can retry.
+   * NOT changed, so the user can retry. Revocation first takes the per-user lock that
+   * magic-link issuance takes, so no link can be committed between revocation and commit.
    *
    * MongoDB: the password write is conditional on the token still holding the user's latest
    * issue number, checked in the same single-document update. A token issued after this one
    * was consumed therefore makes this call fail with `already_used` instead of letting both
    * confirmations write a password. That holds across processes and repository instances.
    * Magic links are revoked before the password is written, so no failure can leave a
-   * changed password with live links. If revocation or the password write fails for any
-   * other reason, the token is put back so the user can retry. Only tokens issued before this
-   * one are retired, so a token requested after this confirmation stays usable.
+   * changed password with live links. The password write also increments the user's
+   * `magic_link_epoch`, so a link issued after the revocation step is refused when used. If
+   * revocation or the password write fails for any other reason, the token is put back so the
+   * user can retry; that restore is best-effort. Only tokens issued before this one are
+   * retired, so a token requested after this confirmation stays usable.
    *
    * `magicLinksInvalidated` in the success outcome is true when a magic-link store is
    * configured and the revocation query ran without error (even if zero rows were affected).

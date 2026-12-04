@@ -7,6 +7,7 @@ import {
   UserId
 } from "../contracts";
 import { ActionTokenRow } from "../../infra/databases/postgresql/types";
+import { MAGIC_LINK_ISSUE_LOCK_KEY } from "./magic.link.repo";
 
 export class PostgresActionTokenRepository implements ActionTokenRepository {
   constructor(
@@ -249,6 +250,13 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
       let magicLinksInvalidated = false;
       const mlTable = this.getMlTable();
       if (mlTable) {
+        // Taken in its own statement so the UPDATE below gets a snapshot from after the lock
+        // was granted: every link committed before then is revoked, and any later issuance
+        // waits until this transaction has committed the new password.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
+          String(input.userId),
+          MAGIC_LINK_ISSUE_LOCK_KEY
+        ]);
         // A thrown error here triggers the catch which rolls back the whole transaction:
         // the password write and the consume are both undone.
         await client.query(

@@ -155,11 +155,46 @@ db.runCommand({
 
 `user_id` is stored as the user's `ObjectId`.
 
+#### Fields added to existing documents
+
+Recovery coordinates through counters on documents you already have. They need no backfill:
+an absent field counts as `0`.
+
+| Collection  | Field              | Written by                                      | Purpose                                                                              |
+| ----------- | ------------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------ |
+| users       | `action_token_seq` | Issuing a recovery token                        | Only the latest token issued can change the password                                 |
+| users       | `magic_link_epoch` | The recovery password write, in the same update | Magic links issued under an earlier epoch are refused                                |
+| magic links | `issued_epoch`     | Issuing a magic link                            | The user's `magic_link_epoch` at issue time, compared with the current one when used |
+
+If either collection has a `$jsonSchema` validator with `additionalProperties: false`, add these
+fields before enabling recovery: `action_token_seq` as an object of numbers, `magic_link_epoch`
+and `issued_epoch` as numbers (`bsonType: ["int", "long", "double"]`).
+
 ### Down
 
 ```js
 db.action_tokens.drop();
+
+// Optional: the fields are ignored once recovery is off.
+db.users.updateMany({}, { $unset: { action_token_seq: "", magic_link_epoch: "" } });
+db.magic_links.updateMany({}, { $unset: { issued_epoch: "" } });
 ```
+
+Adjust `users` and `magic_links` to your `userCollectionName` and `magicLinkCollectionName`.
+
+---
+
+## Magic links issued during a recovery
+
+A magic link issued before a recovery's new password takes effect is revoked, including one
+issued while the confirmation is still running. No schema change is needed for this. It does
+require every manager that issues links into the shared table or collection to run this
+release. Upgrade login and recovery managers together:
+
+- **PostgreSQL:** issuing a link takes a per-user advisory lock that recovery takes before
+  revoking links. An older release does not take it, so its links could slip in between.
+- **MongoDB:** an older release neither records `issued_epoch` nor checks it, so links it
+  issues or accepts ignore the epoch.
 
 ---
 

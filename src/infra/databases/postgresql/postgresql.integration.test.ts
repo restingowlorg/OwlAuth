@@ -4,6 +4,7 @@ import { initPostgres } from "./db";
 import { PostgresUserRepository } from "../../../repositories/postgresql/user.repo";
 import { PostgresAccountSecurityRepository } from "../../../repositories/postgresql/account.security.repo";
 import { PostgresActionTokenRepository } from "../../../repositories/postgresql/action.token.repo";
+import { PostgresMagicLinkRepository } from "../../../repositories/postgresql/magic.link.repo";
 import { RecoveryDelivery } from "../../../core/types";
 import { ActionTokenPurpose, DuplicateUserError } from "../../../repositories/contracts";
 import { createAuthManager } from "../../../core/auth.manager";
@@ -914,6 +915,91 @@ integrationDescribe("PostgreSQL adapter integration", () => {
         });
         await expect(storedPassword(userId)).resolves.toBe("new-hash");
         await expect(linkUsedAt("existing-link")).resolves.toBeInstanceOf(Date);
+      });
+
+      // The race from review: a login manager issues a link after recovery has revoked the
+      // user's links but before it commits the new password. Issuance must wait for that
+      // commit, so the link is issued after the password changed rather than slipping in.
+      it("holds a new magic link back until a pending recovery commits", async () => {
+        await createActionTokenTable();
+        await createMagicLinkTable();
+        const userId = await createUser("link_during_recovery_user");
+        await insertMagicLink(userId, "existing-link");
+        const tokens = new PostgresActionTokenRepository(
+          schema,
+          actionTokenTable,
+          pool,
+          schema,
+          userTable,
+          schema,
+          magicLinkTable
+        );
+        const loginLinks = new PostgresMagicLinkRepository(schema, magicLinkTable, pool);
+        await tokens.createSuperseding({
+          userId,
+          purpose,
+          selector: "sel",
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+
+        // A deferred trigger holds recovery at COMMIT, after its revocation step, until the
+        // test releases `holdKey`.
+        const holdKey = 4242;
+        await pool.query(`
+          CREATE FUNCTION ${schema}.hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN PERFORM pg_advisory_xact_lock(${holdKey}); RETURN NULL; END $$
+        `);
+        await pool.query(`
+          CREATE CONSTRAINT TRIGGER hold_commit AFTER UPDATE ON ${schema}.${userTable}
+          DEFERRABLE INITIALLY DEFERRED
+          FOR EACH ROW EXECUTE FUNCTION ${schema}.hold_commit()
+        `);
+
+        const blocker = await pool.connect();
+        const finished: string[] = [];
+        try {
+          await blocker.query("SELECT pg_advisory_lock($1)", [holdKey]);
+
+          const pendingRecovery = tokens
+            .commitRecovery({ selector: "sel", purpose, userId, passwordHash: "new-hash" })
+            .then((outcome) => {
+              finished.push("recovery");
+              return outcome;
+            });
+          await waitForBlocked("COMMIT");
+
+          const pendingLink = loginLinks
+            .create({
+              userId,
+              lookupKey: "issued-during-recovery",
+              tokenHash: "h",
+              expiresAt: expiresAt()
+            })
+            .then((link) => {
+              finished.push("link");
+              return link;
+            });
+          await waitForBlocked("pg_advisory_xact_lock(hashtext");
+          expect(finished).toEqual([]);
+
+          await blocker.query("SELECT pg_advisory_unlock($1)", [holdKey]);
+
+          await expect(pendingRecovery).resolves.toEqual({
+            ok: true,
+            magicLinksInvalidated: true
+          });
+          await pendingLink;
+          expect(finished).toEqual(["recovery", "link"]);
+        } finally {
+          await blocker.query("SELECT pg_advisory_unlock_all()").catch(() => undefined);
+          blocker.release();
+        }
+
+        await expect(storedPassword(userId)).resolves.toBe("new-hash");
+        await expect(linkUsedAt("existing-link")).resolves.toBeInstanceOf(Date);
+        // Committed only after the new password, so it is a post-recovery link and stays valid.
+        await expect(linkUsedAt("issued-during-recovery")).resolves.toBeNull();
       });
 
       // A recovery-only manager sharing the database with a magic-link login manager. The

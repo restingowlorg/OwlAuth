@@ -496,14 +496,14 @@ export class RecoveryService {
         this.logger.audit({
           type: "PASSWORD_RECOVERY_FAILURE",
           userId: user.id,
-          metadata: { reason: "Active sessions could not be revoked" },
+          metadata: { reason: "Magic links could not be revoked" },
           correlationId: options?.correlationId
         });
         return {
           success: false,
           data: undefined,
           message:
-            "Could not revoke active sessions, so the password was not changed. Please try again.",
+            "Could not revoke existing magic links, so the password was not changed. Please try again.",
           httpCode: 500
         };
       }

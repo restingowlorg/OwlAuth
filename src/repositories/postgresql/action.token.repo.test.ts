@@ -228,6 +228,7 @@ describe("PostgresActionTokenRepository", () => {
         .mockResolvedValueOnce({ rowCount: 1 }) // consume
         .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
         .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockResolvedValueOnce(undefined) // magic-link issue lock
         .mockResolvedValueOnce({ rowCount: 2 }) // magic links
         .mockResolvedValueOnce(undefined); // COMMIT
 
@@ -242,8 +243,10 @@ describe("PostgresActionTokenRepository", () => {
       expect(statements[2]).toMatch(/WHERE selector = \$1 .* expires_at > NOW\(\)/);
       expect(statements[3]).toMatch(/WHERE user_id = \$1 AND purpose = \$2 AND used_at IS NULL/);
       expect(statements[4]).toMatch(/"auth"\."users" SET password = \$1/);
-      expect(statements[5]).toMatch(/"auth"\."magic_links"/);
-      expect(statements[6]).toBe("COMMIT");
+      expect(statements[5]).toMatch(/pg_advisory_xact_lock/);
+      expect(clientQuery.mock.calls[5][1]).toEqual(["42", "owlauth:magic_link_issue"]);
+      expect(statements[6]).toMatch(/"auth"\."magic_links"/);
+      expect(statements[7]).toBe("COMMIT");
       expect(clientRelease).toHaveBeenCalled();
     });
 
@@ -300,6 +303,7 @@ describe("PostgresActionTokenRepository", () => {
         .mockResolvedValueOnce({ rowCount: 1 }) // consume
         .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
         .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockResolvedValueOnce(undefined) // magic-link issue lock
         .mockRejectedValueOnce(new Error("relation magic_links does not exist"));
 
       await expect(repoWithMagicLinks.commitRecovery(commitInput)).resolves.toEqual({
@@ -318,6 +322,7 @@ describe("PostgresActionTokenRepository", () => {
         .mockResolvedValueOnce({ rowCount: 1 }) // consume
         .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
         .mockResolvedValueOnce({ rowCount: 1 }) // password
+        .mockResolvedValueOnce(undefined) // magic-link issue lock
         .mockResolvedValueOnce({ rowCount: 1 }) // magic links
         .mockRejectedValueOnce(new Error("connection terminated")); // COMMIT
 

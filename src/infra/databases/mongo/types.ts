@@ -9,6 +9,12 @@ export interface IMongoMagicLinkDoc {
   used_at: Date | null;
   created_at: Date;
   updated_at: Date;
+  /**
+   * The user's `magic_link_epoch` when the link was issued. A link whose epoch is below the
+   * user's current one was issued before a password recovery and is treated as revoked.
+   * Absent counts as 0.
+   */
+  issued_epoch?: number;
 }
 
 export interface IMongoUserDoc {
@@ -23,6 +29,11 @@ export interface IMongoUserDoc {
    * the action token repository; absent until the user's first token is issued.
    */
   action_token_seq?: Partial<Record<string, number>>;
+  /**
+   * Incremented in the same single-document update that writes a recovered password. Magic
+   * links issued under an earlier value are no longer accepted. Absent counts as 0.
+   */
+  magic_link_epoch?: number;
 }
 
 export interface IMongoActionTokenDoc {

@@ -284,7 +284,7 @@ export async function connectMongo(options: InitMongoOptions & BaseAuthOptions):
     // Initialize repositories
     return {
       userRepo: new MongoUserRepo(userColl),
-      magicLinkRepo: magicColl ? new MongoMagicLinkRepo(magicColl) : undefined,
+      magicLinkRepo: magicColl ? new MongoMagicLinkRepo(magicColl, userColl) : undefined,
       accountSecurityRepo: accountSecurityColl
         ? new MongoAccountSecurityRepo(accountSecurityColl)
         : undefined,
