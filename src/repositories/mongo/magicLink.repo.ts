@@ -33,9 +33,10 @@ export class MongoMagicLinkRepo implements MagicLinkRepository {
 
   private async currentEpoch(userId: ObjectId): Promise<number | undefined> {
     if (!this.userCollection) return undefined;
+    // A lagging secondary can still return the epoch from before password recovery.
     const user = await this.userCollection.findOne(
       { _id: userId },
-      { projection: { magic_link_epoch: 1 } }
+      { projection: { magic_link_epoch: 1 }, readPreference: "primary" }
     );
     return user?.magic_link_epoch ?? 0;
   }

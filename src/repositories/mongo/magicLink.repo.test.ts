@@ -1,4 +1,4 @@
-import { Collection, ObjectId } from "mongodb";
+import { Collection, FindOptions, ObjectId } from "mongodb";
 import { MongoMagicLinkRepo } from "./magicLink.repo";
 import { IMongoMagicLinkDoc, IMongoUserDoc } from "../../infra/databases/mongo/types";
 
@@ -15,7 +15,7 @@ describe("MongoMagicLinkRepo", () => {
     findOneAndUpdate
   } as unknown as Collection<IMongoMagicLinkDoc>;
 
-  const userFindOne = jest.fn<Promise<unknown>, [unknown, unknown]>();
+  const userFindOne = jest.fn<Promise<unknown>, [unknown, FindOptions]>();
   const userCollection = { findOne: userFindOne } as unknown as Collection<IMongoUserDoc>;
 
   const repo = new MongoMagicLinkRepo(collection, userCollection);
@@ -38,10 +38,11 @@ describe("MongoMagicLinkRepo", () => {
     };
   }
 
-  function userEpoch(epoch: number | undefined): void {
-    userFindOne.mockResolvedValue(
-      epoch === undefined ? { _id: userId } : { magic_link_epoch: epoch }
-    );
+  function userEpoch(primaryEpoch: number | undefined, secondaryEpoch = primaryEpoch): void {
+    userFindOne.mockImplementation((_filter, options) => {
+      const epoch = options.readPreference === "primary" ? primaryEpoch : secondaryEpoch;
+      return Promise.resolve(epoch === undefined ? { _id: userId } : { magic_link_epoch: epoch });
+    });
   }
 
   beforeEach(() => {
@@ -50,8 +51,8 @@ describe("MongoMagicLinkRepo", () => {
   });
 
   describe("create", () => {
-    it("records the user's current epoch on the link", async () => {
-      userEpoch(4);
+    it("records the primary's epoch on the link when a secondary is behind", async () => {
+      userEpoch(4, 3);
       insertOne.mockResolvedValue({ insertedId: new ObjectId() });
 
       await repo.create({
@@ -63,7 +64,7 @@ describe("MongoMagicLinkRepo", () => {
 
       expect(userFindOne).toHaveBeenCalledWith(
         { _id: userId },
-        { projection: { magic_link_epoch: 1 } }
+        { projection: { magic_link_epoch: 1 }, readPreference: "primary" }
       );
       expect(insertOne.mock.calls[0][0].issued_epoch).toBe(4);
     });
@@ -109,9 +110,9 @@ describe("MongoMagicLinkRepo", () => {
       expect(updateOne).not.toHaveBeenCalled();
     });
 
-    it("reports a link issued before the last recovery as used, and marks it", async () => {
+    it("reports a superseded link as used even when a secondary is behind", async () => {
       findOne.mockResolvedValue(link({ issued_epoch: 2 }));
-      userEpoch(3);
+      userEpoch(3, 2);
 
       const found = await repo.findByLookupKey("lookup-key-12345");
 
@@ -157,7 +158,7 @@ describe("MongoMagicLinkRepo", () => {
     // A recovery that lands between the service's lookup and its consume still wins.
     it("refuses a link superseded after it was looked up, leaving it spent", async () => {
       findOneAndUpdate.mockResolvedValue(link({ issued_epoch: 2 }));
-      userEpoch(3);
+      userEpoch(3, 2);
 
       await expect(repo.consume("lookup-key-12345")).resolves.toBe(false);
       expect(userFindOne.mock.invocationCallOrder[0]).toBeGreaterThan(
