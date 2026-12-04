@@ -1,6 +1,14 @@
-import { Pool } from "pg";
+import { Pool, QueryResult } from "pg";
 import { MagicLinkToken, MagicLinkRepository, UserId } from "../contracts";
 import { MagicLinkRow } from "../../infra/databases/postgresql/types";
+
+/**
+ * Second key of the per-user advisory lock taken by magic-link issuance and by password
+ * recovery's revocation step. Holding it until commit means a link is either committed before
+ * recovery revokes the user's links (and is revoked), or inserted after recovery commits the
+ * new password (and stays valid). No link can land in between.
+ */
+export const MAGIC_LINK_ISSUE_LOCK_KEY = "owlauth:magic_link_issue";
 
 export class PostgresMagicLinkRepository implements MagicLinkRepository {
   constructor(
@@ -20,14 +28,29 @@ export class PostgresMagicLinkRepository implements MagicLinkRepository {
     expiresAt: Date;
     usedAt?: Date | null;
   }): Promise<MagicLinkToken> {
-    const result = await this.pool.query<MagicLinkRow>(
-      `
-      INSERT INTO ${this.getTable()} (user_id, lookup_key, token_hash, expires_at, used_at)
-      VALUES ($1, $2, $3, $4, $5)
-      RETURNING *
-      `,
-      [token.userId, token.lookupKey, token.tokenHash, token.expiresAt, token.usedAt ?? null]
-    );
+    const client = await this.pool.connect();
+    let result: QueryResult<MagicLinkRow>;
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
+        String(token.userId),
+        MAGIC_LINK_ISSUE_LOCK_KEY
+      ]);
+      result = await client.query<MagicLinkRow>(
+        `
+        INSERT INTO ${this.getTable()} (user_id, lookup_key, token_hash, expires_at, used_at)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING *
+        `,
+        [token.userId, token.lookupKey, token.tokenHash, token.expiresAt, token.usedAt ?? null]
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
 
     const row = result.rows[0];
 

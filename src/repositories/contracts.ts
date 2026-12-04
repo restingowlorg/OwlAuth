@@ -24,6 +24,142 @@ export type MagicLinkToken = {
 };
 
 /**
+ * What a stored action token authorises. A token is bound to exactly one purpose, and the
+ * purpose is part of every lookup, so a token minted for one action cannot be spent on
+ * another even if its row is found.
+ *
+ * These are local authentication actions only. An action token is never an application
+ * credential: it is not a bearer, access, refresh or JWT token, and it grants nothing until
+ * it is exchanged through the flow that issued it.
+ */
+export type ActionTokenPurpose = "password_recovery";
+
+/**
+ * Every valid purpose. Kept beside the type so the two cannot drift, and used to validate
+ * the datastore constraint that restricts the stored column.
+ */
+export const ACTION_TOKEN_PURPOSES: readonly ActionTokenPurpose[] = ["password_recovery"];
+
+/**
+ * A single-use token for a local authentication action.
+ *
+ * `selector` is stored in the clear and identifies the row; `tokenHash` is the hash of the
+ * secret half, which is never stored. Finding a row therefore proves nothing — the secret
+ * still has to verify against the hash.
+ */
+export type ActionToken = {
+  id: string;
+  userId: UserId;
+  purpose: ActionTokenPurpose;
+  selector: string;
+  tokenHash: string;
+  expiresAt: Date;
+  usedAt: Date | null;
+  createdAt: Date;
+};
+
+/**
+ * Result of a full recovery commit that spans the action token, user password, and magic
+ * links tables. `ok: true` means every write succeeded. Every `ok: false` outcome means the
+ * password was NOT changed, on every adapter, so the service can answer each one the same
+ * way whichever store is behind it:
+ *
+ * - `already_used`           — the token was already spent or has expired
+ * - `password_update_failed` — the password could not be written
+ * - `revocation_failed`      — the user's magic links could not be revoked, so the password
+ *                              was deliberately left unchanged
+ *
+ * For the two failure reasons the token is left usable where the adapter can guarantee it,
+ * so the user can retry; see each implementation for its guarantee.
+ */
+export type RecoveryCommitOutcome =
+  | { ok: true; magicLinksInvalidated: boolean }
+  | { ok: false; reason: "already_used" | "password_update_failed" | "revocation_failed" };
+
+/**
+ * Optional store for single-use action tokens. Required only by the flows that issue them,
+ * such as password recovery.
+ */
+export interface ActionTokenRepository {
+  create(input: {
+    userId: UserId;
+    purpose: ActionTokenPurpose;
+    selector: string;
+    tokenHash: string;
+    expiresAt: Date;
+  }): Promise<ActionToken>;
+
+  findBySelector(selector: string, purpose: ActionTokenPurpose): Promise<ActionToken | null>;
+
+  /**
+   * Spend the token, as one atomic conditional write.
+   *
+   * Marks it used only if it is currently unused and unexpired, and reports whether this
+   * call was the one that did so. The unused condition is part of the same write, so two
+   * concurrent callers cannot both be told yes — which is what stops a token being redeemed
+   * twice. Implementations judge expiry with whichever clock they can read atomically, so
+   * callers must not rely on it alone; the service checks expiry itself as well.
+   */
+  consume(selector: string, purpose: ActionTokenPurpose): Promise<boolean>;
+
+  /**
+   * Issue a new token of `purpose` for the user, superseding every earlier one: after this
+   * returns, only the new token can be redeemed through `commitRecovery`.
+   *
+   * PostgreSQL retires the earlier tokens and inserts the new one in one transaction, under a
+   * per-user advisory lock. MongoDB gives each token the next number from a per-user counter
+   * held on the user document, and `commitRecovery` accepts only the token holding the latest
+   * number. That rule holds across processes and repository instances, even if two concurrent
+   * issuances both leave a token marked unused.
+   *
+   * Returns `null` if the token could not be stored, so the service can bail out cleanly.
+   */
+  createSuperseding(input: {
+    userId: UserId;
+    purpose: ActionTokenPurpose;
+    selector: string;
+    tokenHash: string;
+    expiresAt: Date;
+  }): Promise<ActionToken | null>;
+
+  /** Mark every outstanding token of this purpose for the user as used. */
+  invalidateByUserId(userId: UserId, purpose: ActionTokenPurpose): Promise<boolean>;
+
+  /**
+   * Atomically consume the token, revoke the user's magic links, update their password, and
+   * retire their other outstanding tokens of the same purpose.
+   *
+   * PostgreSQL: every write runs inside one transaction that also takes the same advisory
+   * lock used by `createSuperseding`. This serializes confirmations with new issuances for the
+   * same user+purpose, closing the window where a new token could be issued and a second
+   * confirmation land after the first one consumes its token but before it saves the password.
+   * If any step fails the transaction rolls back: the token is NOT spent and the password is
+   * NOT changed, so the user can retry. Revocation first takes the per-user lock that
+   * magic-link issuance takes, so no link can be committed between revocation and commit.
+   *
+   * MongoDB: the password write is conditional on the token still holding the user's latest
+   * issue number, checked in the same single-document update. A token issued after this one
+   * was consumed therefore makes this call fail with `already_used` instead of letting both
+   * confirmations write a password. That holds across processes and repository instances.
+   * Magic links are revoked before the password is written, so no failure can leave a
+   * changed password with live links. The password write also increments the user's
+   * `magic_link_epoch`, so a link issued after the revocation step is refused when used. If
+   * revocation or the password write fails for any other reason, the token is put back so the
+   * user can retry; that restore is best-effort. Only tokens issued before this one are
+   * retired, so a token requested after this confirmation stays usable.
+   *
+   * `magicLinksInvalidated` in the success outcome is true when a magic-link store is
+   * configured and the revocation query ran without error (even if zero rows were affected).
+   */
+  commitRecovery(input: {
+    selector: string;
+    purpose: ActionTokenPurpose;
+    userId: UserId;
+    passwordHash: string;
+  }): Promise<RecoveryCommitOutcome>;
+}
+
+/**
  * Durable account policy state.
  *
  * `disabled` is an administrative decision that denies authentication until it is reversed.
@@ -84,6 +220,7 @@ export type AuthDB = {
   userRepo: UserRepository;
   magicLinkRepo?: MagicLinkRepository;
   accountSecurityRepo?: AccountSecurityRepository;
+  actionTokenRepo?: ActionTokenRepository;
   close: () => Promise<void>;
 };
 

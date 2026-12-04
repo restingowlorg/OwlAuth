@@ -1,7 +1,14 @@
 /* eslint-disable no-console */
 import { createAuthManager } from "./auth.manager";
 import { SecurityAuditLogger as ConsoleAuditLogger } from "../infra/security/security-audit-logger";
-import type { AuthDB, MagicLinkRepository, UserRepository } from "../repositories/contracts";
+import type {
+  ActionToken,
+  ActionTokenRepository,
+  AuthDB,
+  MagicLinkRepository,
+  UserRepository
+} from "../repositories/contracts";
+import type { RecoveryDelivery } from "./types";
 import type { AuthOptions, AuthType } from "./types";
 import type { IDatabaseAdapter } from "../infra/databases/types";
 import type { ICryptoAdapter } from "../infra/security/types";
@@ -444,6 +451,119 @@ describe("createAuthManager audit sink", () => {
       expect(Date.now() - startedAt).toBeGreaterThanOrEqual(290);
       expect(events).toEqual([
         expect.objectContaining({ type: "MAGIC_LINK_FAILURE", email: "a@b.com" })
+      ]);
+    });
+  });
+
+  // A delivery callback's error can carry the live token, for example in a queue's error
+  // message, and the redactor does not recognise an opaque selector.verifier inside text.
+  // Through the real manager and auditor, nothing it throws may reach any log or event.
+  describe("recovery delivery errors never reach the logs", () => {
+    // generateToken is mocked to MAGIC_TOKEN, so the issued token is MAGIC_TOKEN twice.
+    const RECOVERY_TOKEN = `${MAGIC_TOKEN}.${MAGIC_TOKEN}`;
+
+    /** The recorded calls of each mocked function, in one list. */
+    function callsOf(...mocks: unknown[]): unknown[][] {
+      return mocks.flatMap((mock) => (mock as jest.Mock<unknown, unknown[]>).mock.calls);
+    }
+
+    /** Every argument of every call, with an Error's message and stack spelled out. */
+    function everythingLogged(calls: unknown[][]): string {
+      return JSON.stringify(calls, (_key, value: unknown) =>
+        value instanceof Error ? `${value.message}\n${value.stack ?? ""}` : value
+      );
+    }
+
+    async function requestWithFailingDelivery(
+      fail: (delivery: RecoveryDelivery) => Promise<void>,
+      extra: Partial<AuthOptions<"credentials" | "recovery">> = {}
+    ): Promise<void> {
+      const actionTokenRepo = {
+        createSuperseding: jest
+          .fn<Promise<ActionToken | null>, [Parameters<ActionTokenRepository["create"]>[0]]>()
+          .mockImplementation((input) =>
+            Promise.resolve({ id: "t1", ...input, usedAt: null, createdAt: new Date() })
+          ),
+        create: jest.fn(),
+        findBySelector: jest.fn(),
+        consume: jest.fn(),
+        invalidateByUserId: jest.fn(),
+        commitRecovery: jest.fn()
+      } as unknown as ActionTokenRepository;
+      const db: AuthDB = {
+        userRepo,
+        actionTokenRepo,
+        close: jest.fn<Promise<void>, []>().mockResolvedValue(undefined)
+      };
+
+      let attempted!: () => void;
+      const deliveryAttempted = new Promise<void>((resolve) => {
+        attempted = resolve;
+      });
+
+      const auth = await createAuthManager<"credentials" | "recovery">({
+        adapter: { connect: jest.fn().mockResolvedValue(db) } as unknown as IDatabaseAdapter,
+        authTypes: ["credentials", "recovery"],
+        cryptoAdapter: crypto,
+        recovery: {
+          baseUrl: "https://app.example/reset",
+          deliver: (delivery) => {
+            attempted();
+            return fail(delivery);
+          }
+        },
+        ...extra
+      });
+
+      await auth.recovery.request("a@b.com", { correlationId: "req-d" });
+      await deliveryAttempted;
+      // Let the contained failure be reported.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    const throwsSync = (delivery: RecoveryDelivery): Promise<void> => {
+      throw new Error(`Queue rejected reset link ${delivery.url}`);
+    };
+    const rejects = (delivery: RecoveryDelivery): Promise<void> =>
+      Promise.reject(new Error(`Queue rejected token ${delivery.token}`));
+
+    it.each([
+      ["throws", throwsSync],
+      ["rejects", rejects]
+    ])("on the console when the callback %s", async (_label, fail) => {
+      await requestWithFailingDelivery(fail);
+
+      const logged = everythingLogged(
+        callsOf(console.log, console.info, console.warn, console.error)
+      );
+
+      expect(logged).toContain("Recovery delivery failed");
+      expect(logged).not.toContain(MAGIC_TOKEN);
+      expect(logged).not.toContain(RECOVERY_TOKEN);
+    });
+
+    it.each([
+      ["throws", throwsSync],
+      ["rejects", rejects]
+    ])("in custom diagnostics when the callback %s", async (_label, fail) => {
+      const custom = { audit: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+
+      await requestWithFailingDelivery(fail, { auditSink: custom });
+
+      expect(custom.error).toHaveBeenCalledWith(
+        "Recovery delivery failed",
+        expect.anything(),
+        expect.anything(),
+        "req-d"
+      );
+      const logged = everythingLogged(
+        callsOf(custom.audit, custom.info, custom.warn, custom.error, console.error)
+      );
+      expect(logged).not.toContain(MAGIC_TOKEN);
+      expect(logged).not.toContain(RECOVERY_TOKEN);
+      expect(custom.audit.mock.calls.map(([event]) => (event as AuthAuditEvent).type)).toEqual([
+        "PASSWORD_RECOVERY_REQUESTED",
+        "PASSWORD_RECOVERY_FAILURE"
       ]);
     });
   });
