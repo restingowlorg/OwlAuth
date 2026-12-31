@@ -99,7 +99,7 @@ jobs:
 
     env:
       POSTGRES_TEST_URL: postgresql://owlauth:owlauth_test_password@localhost:5432/owlauth_test
-      MONGODB_TEST_URI: mongodb://localhost:27017/owlauth_test
+      MONGODB_TEST_URI: mongodb://127.0.0.1:27017/owlauth_test
 
     steps:
       - name: Checkout
