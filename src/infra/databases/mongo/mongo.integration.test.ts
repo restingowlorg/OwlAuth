@@ -14,7 +14,7 @@ import { MongoActionTokenRepo } from "../../../repositories/mongo/actionToken.re
 import { MongoMagicLinkRepo } from "../../../repositories/mongo/magicLink.repo";
 import { ActionTokenPurpose, DuplicateUserError } from "../../../repositories/contracts";
 import { createAuthManager } from "../../../core/auth.manager";
-import { RecoveryDelivery } from "../../../core/types";
+import { EmailVerificationDelivery, RecoveryDelivery } from "../../../core/types";
 import { BcryptAdapter } from "../../security/bcrypt.adapter";
 
 const configuredMongoUri = process.env.MONGODB_TEST_URI;
@@ -1016,6 +1016,257 @@ integrationDescribe("MongoDB adapter integration", () => {
         await managerA.disconnectDB();
         await managerB.disconnectDB();
       }
+    });
+
+    // Email verification shares the action token store with recovery.
+    describe("email verification", () => {
+      const expiresAt = () => new Date(Date.now() + 60_000);
+
+      async function createVerifiedStateCollection(): Promise<
+        Collection<IMongoAccountSecurityDoc>
+      > {
+        const collection = await database.createCollection<IMongoAccountSecurityDoc>(
+          accountSecurityCollectionName,
+          {
+            validator: {
+              $jsonSchema: {
+                bsonType: "object",
+                required: ["user_id", "status", "email_verified_at", "updated_at"],
+                properties: {
+                  user_id: { bsonType: "objectId" },
+                  status: { enum: ["active", "pending_email_verification", "disabled"] },
+                  email_verified_at: { bsonType: ["date", "null"] },
+                  updated_at: { bsonType: "date" }
+                }
+              }
+            }
+          }
+        );
+        await collection.createIndex({ user_id: 1 }, { unique: true });
+        return collection;
+      }
+
+      async function userWithState(
+        states: Collection<IMongoAccountSecurityDoc>,
+        label: string,
+        status: IMongoAccountSecurityDoc["status"]
+      ): Promise<string> {
+        const userId = await createUser(label);
+        await states.insertOne({
+          user_id: new ObjectId(userId),
+          status,
+          email_verified_at: null,
+          updated_at: new Date()
+        });
+        return userId;
+      }
+
+      async function issue(repo: MongoActionTokenRepo, userId: string, selector: string) {
+        const token = await repo.createSuperseding({
+          userId,
+          purpose: "email_verification",
+          selector,
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+        expect(token).not.toBeNull();
+      }
+
+      it("marks a pending account active and verified, and spends the token", async () => {
+        const tokens = await createActionTokenCollection();
+        const states = await createVerifiedStateCollection();
+        const repo = new MongoActionTokenRepo(
+          tokens,
+          database.collection(userCollectionName),
+          undefined,
+          states
+        );
+        const userId = await userWithState(states, "verify_pending", "pending_email_verification");
+        await issue(repo, userId, "sel-a");
+
+        const commit = { selector: "sel-a", purpose: "email_verification" as const, userId };
+        await expect(repo.commitEmailVerification(commit)).resolves.toEqual({
+          ok: true,
+          previousStatus: "pending_email_verification",
+          alreadyVerified: false
+        });
+
+        const state = await states.findOne({ user_id: new ObjectId(userId) });
+        expect(state?.status).toBe("active");
+        expect(state?.email_verified_at).toBeInstanceOf(Date);
+        await expect(repo.commitEmailVerification(commit)).resolves.toEqual({
+          ok: false,
+          reason: "already_used"
+        });
+      });
+
+      it("keeps an existing verification timestamp", async () => {
+        const tokens = await createActionTokenCollection();
+        const states = await createVerifiedStateCollection();
+        const repo = new MongoActionTokenRepo(
+          tokens,
+          database.collection(userCollectionName),
+          undefined,
+          states
+        );
+        const userId = await userWithState(states, "verify_twice", "active");
+        const verifiedAt = new Date("2026-01-01T00:00:00Z");
+        await states.updateOne(
+          { user_id: new ObjectId(userId) },
+          { $set: { email_verified_at: verifiedAt } }
+        );
+        await issue(repo, userId, "sel-t");
+
+        await expect(
+          repo.commitEmailVerification({ selector: "sel-t", purpose: "email_verification", userId })
+        ).resolves.toMatchObject({ ok: true, alreadyVerified: true });
+        expect(
+          (await states.findOne({ user_id: new ObjectId(userId) }))?.email_verified_at
+        ).toEqual(verifiedAt);
+      });
+
+      it("lets exactly one of many concurrent confirmations succeed", async () => {
+        const tokens = await createActionTokenCollection();
+        const states = await createVerifiedStateCollection();
+        const repo = new MongoActionTokenRepo(
+          tokens,
+          database.collection(userCollectionName),
+          undefined,
+          states
+        );
+        const userId = await userWithState(states, "verify_race", "pending_email_verification");
+        await issue(repo, userId, "sel-race");
+
+        const outcomes = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            repo.commitEmailVerification({
+              selector: "sel-race",
+              purpose: "email_verification",
+              userId
+            })
+          )
+        );
+
+        expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
+      });
+
+      it("refuses a disabled account and puts the token back", async () => {
+        const tokens = await createActionTokenCollection();
+        const states = await createVerifiedStateCollection();
+        const repo = new MongoActionTokenRepo(
+          tokens,
+          database.collection(userCollectionName),
+          undefined,
+          states
+        );
+        const userId = await userWithState(states, "verify_disabled", "disabled");
+        await issue(repo, userId, "sel-d");
+
+        await expect(
+          repo.commitEmailVerification({ selector: "sel-d", purpose: "email_verification", userId })
+        ).resolves.toEqual({ ok: false, reason: "not_permitted" });
+
+        const state = await states.findOne({ user_id: new ObjectId(userId) });
+        expect(state?.status).toBe("disabled");
+        expect(state?.email_verified_at).toBeNull();
+        expect((await repo.findBySelector("sel-d", "email_verification"))?.usedAt).toBeNull();
+      });
+
+      it("puts the token back when the account write fails, so the user can retry", async () => {
+        const tokens = await createActionTokenCollection();
+        const states = await createVerifiedStateCollection();
+        const failingStates = new Proxy(states, {
+          get(obj, prop) {
+            if (prop === "findOneAndUpdate")
+              return () => Promise.reject(new Error("socket closed"));
+            const value: unknown = Reflect.get(obj, prop, obj);
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(obj)
+              : value;
+          }
+        });
+        const users = database.collection<IMongoUserDoc>(userCollectionName);
+        const failing = new MongoActionTokenRepo(tokens, users, undefined, failingStates);
+        const working = new MongoActionTokenRepo(tokens, users, undefined, states);
+        const userId = await userWithState(states, "verify_fail", "pending_email_verification");
+        await issue(working, userId, "sel-f");
+        const commit = { selector: "sel-f", purpose: "email_verification" as const, userId };
+
+        await expect(failing.commitEmailVerification(commit)).resolves.toEqual({
+          ok: false,
+          reason: "update_failed"
+        });
+        expect((await states.findOne({ user_id: new ObjectId(userId) }))?.status).toBe(
+          "pending_email_verification"
+        );
+
+        await expect(working.commitEmailVerification(commit)).resolves.toMatchObject({ ok: true });
+      });
+
+      it("verifies an account end to end through the public API", async () => {
+        await createActionTokenCollection();
+        await createVerifiedStateCollection();
+
+        const deliveries: EmailVerificationDelivery[] = [];
+        let delivered!: () => void;
+        const firstDelivery = new Promise<void>((resolve) => {
+          delivered = resolve;
+        });
+
+        const auth = await createAuthManager({
+          adapter: new MongoAdapter({
+            mongoUri,
+            userCollectionName,
+            accountSecurityCollectionName,
+            actionTokenCollectionName
+          }),
+          authTypes: ["credentials", "emailVerification"],
+          accountSecurity: true,
+          emailVerification: {
+            deliver: (delivery) => {
+              deliveries.push(delivery);
+              delivered();
+            },
+            allowedRedirectUrls: ["https://app.example/welcome"],
+            baseUrl: "https://app.example/verify",
+            requireVerifiedEmailFor: ["login"]
+          }
+        });
+
+        try {
+          const password = `Rk9!-${randomUUID()}`;
+          const signup = await auth.credentials.signup(
+            "verifyme@example.com",
+            "verifyme",
+            password
+          );
+          expect(signup.httpCode).toBe(201);
+
+          // requireOnSignup is off, so the app asks for a token itself.
+          const blocked = await auth.credentials.login("verifyme@example.com", password);
+          expect(blocked.httpCode).toBe(403);
+
+          const rejected = await auth.emailVerification.request("verifyme@example.com", {
+            redirectUrl: "https://evil.example/"
+          });
+          expect(rejected.httpCode).toBe(400);
+
+          const requested = await auth.emailVerification.request("verifyme@example.com", {
+            redirectUrl: "https://app.example/welcome"
+          });
+          expect(requested.httpCode).toBe(202);
+          await firstDelivery;
+          expect(deliveries[0].redirectUrl).toBe("https://app.example/welcome");
+
+          const confirmed = await auth.emailVerification.confirm(deliveries[0].token);
+          expect(confirmed.success).toBe(true);
+
+          const login = await auth.credentials.login("verifyme@example.com", password);
+          expect(login.success).toBe(true);
+        } finally {
+          await auth.disconnectDB();
+        }
+      });
     });
   });
 });

@@ -76,10 +76,12 @@ owlauth validates at startup that the table exists and has the columns
 `id, user_id, purpose, selector, token_hash, expires_at, used_at, created_at`, that `user_id`,
 `purpose`, `selector`, `token_hash` and `expires_at` are `NOT NULL`, that `selector` has a
 non-partial single-column unique index, that `user_id` is a foreign key to your users table,
-and that `purpose` is restricted to exactly the purposes owlauth knows.
+and that `purpose` permits every purpose your enabled flows issue and nothing owlauth does
+not know.
 
-**The `purpose` column must be restricted to exactly `'password_recovery'`.** Either form is
-accepted:
+**For recovery, the `purpose` column must permit `'password_recovery'`.** It may also permit
+`'email_verification'`, which [email verification](ROOS-36-email-verification.md) requires.
+Either form is accepted:
 
 ```sql
 -- a CHECK constraint, as shown above
@@ -90,9 +92,9 @@ CREATE TYPE action_token_purpose AS ENUM ('password_recovery');
 -- ... purpose action_token_purpose NOT NULL
 ```
 
-A constraint permitting any other value is rejected at startup, and so is one combined with a
-predicate on another column. When a later release adds a purpose, its migration widens this
-constraint.
+A constraint permitting any value owlauth does not know is rejected at startup, and so is one
+combined with a predicate on another column. When you enable a flow that adds a purpose, its
+migration widens this constraint.
 
 ### Down
 

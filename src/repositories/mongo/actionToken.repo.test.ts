@@ -1,6 +1,7 @@
 import { Collection, ObjectId } from "mongodb";
 import { MongoActionTokenRepo } from "./actionToken.repo";
 import {
+  IMongoAccountSecurityDoc,
   IMongoActionTokenDoc,
   IMongoMagicLinkDoc,
   IMongoUserDoc
@@ -474,6 +475,158 @@ describe("MongoActionTokenRepo", () => {
         ok: true,
         magicLinksInvalidated: true
       });
+    });
+  });
+
+  describe("commitEmailVerification", () => {
+    const accountFindOneAndUpdate = jest.fn<Promise<unknown>, [unknown, unknown, unknown]>();
+
+    const verifyingRepo = new MongoActionTokenRepo(collection, userCollection, undefined, {
+      findOneAndUpdate: accountFindOneAndUpdate
+    } as unknown as Collection<IMongoAccountSecurityDoc>);
+
+    const commitInput = { selector: "sel", purpose: "email_verification" as const, userId };
+
+    const storedToken = {
+      _id: new ObjectId(),
+      user_id: new ObjectId(userId),
+      purpose: "email_verification",
+      selector: "sel",
+      token_hash: "hash",
+      expires_at: expiresAt,
+      used_at: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+      issue_seq: 1
+    };
+
+    beforeEach(() => {
+      findOneAndUpdate.mockResolvedValue(storedToken);
+      accountFindOneAndUpdate.mockResolvedValue({
+        user_id: new ObjectId(userId),
+        status: "pending_email_verification",
+        email_verified_at: null,
+        updated_at: new Date()
+      });
+      updateMany.mockResolvedValue({ acknowledged: true, modifiedCount: 0 });
+      updateOne.mockResolvedValue({ modifiedCount: 1 });
+    });
+
+    it("consumes the token bound to its user, then marks the account verified", async () => {
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: true,
+        previousStatus: "pending_email_verification",
+        alreadyVerified: false
+      });
+
+      expect(findOneAndUpdate.mock.calls[0][0]).toEqual({
+        selector: "sel",
+        purpose: "email_verification",
+        user_id: new ObjectId(userId),
+        used_at: null,
+        expires_at: { $gt: expect.any(Date) as Date }
+      });
+
+      const [filter, update] = accountFindOneAndUpdate.mock.calls[0];
+      // Conditional on status in the same atomic write, so a disabled account is never
+      // marked verified, even one disabled after the token was checked.
+      expect(filter).toEqual({
+        user_id: new ObjectId(userId),
+        status: { $in: ["pending_email_verification", "active"] }
+      });
+      expect(update).toEqual([
+        {
+          $set: {
+            status: "active",
+            email_verified_at: { $ifNull: ["$email_verified_at", expect.any(Date)] },
+            updated_at: expect.any(Date) as Date
+          }
+        }
+      ]);
+      expect(findOneAndUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+        accountFindOneAndUpdate.mock.invocationCallOrder[0]
+      );
+      // Siblings retired; nothing put back.
+      expect(updateMany.mock.calls[0][0]).toEqual({
+        user_id: new ObjectId(userId),
+        purpose: "email_verification",
+        used_at: null
+      });
+      expect(updateOne).not.toHaveBeenCalled();
+    });
+
+    it("reports an account that was already verified", async () => {
+      accountFindOneAndUpdate.mockResolvedValueOnce({
+        user_id: new ObjectId(userId),
+        status: "active",
+        email_verified_at: new Date(),
+        updated_at: new Date()
+      });
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: true,
+        previousStatus: "active",
+        alreadyVerified: true
+      });
+    });
+
+    it("reports already_used without touching the account", async () => {
+      findOneAndUpdate.mockResolvedValueOnce(null);
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "already_used"
+      });
+      expect(accountFindOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it("puts the token back when the account may not be verified", async () => {
+      accountFindOneAndUpdate.mockResolvedValueOnce(null);
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "not_permitted"
+      });
+      const consumedAt = (findOneAndUpdate.mock.calls[0][1] as { $set: { used_at: Date } }).$set
+        .used_at;
+      expect(updateOne).toHaveBeenCalledWith(
+        { selector: "sel", purpose: "email_verification", used_at: consumedAt },
+        { $set: { used_at: null, updated_at: expect.any(Date) as Date } }
+      );
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it("puts the token back when the account write fails", async () => {
+      accountFindOneAndUpdate.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "update_failed"
+      });
+      expect(updateOne).toHaveBeenCalledTimes(1);
+    });
+
+    it("still succeeds when retiring sibling tokens fails", async () => {
+      updateMany.mockRejectedValueOnce(new Error("socket closed"));
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toMatchObject({
+        ok: true
+      });
+    });
+
+    it("spends nothing when no account security collection was given", async () => {
+      await expect(repo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "update_failed"
+      });
+      expect(findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it("spends nothing for a malformed user id", async () => {
+      await expect(
+        verifyingRepo.commitEmailVerification({ ...commitInput, userId: "nope" })
+      ).resolves.toEqual({ ok: false, reason: "update_failed" });
+      expect(findOneAndUpdate).not.toHaveBeenCalled();
     });
   });
 });

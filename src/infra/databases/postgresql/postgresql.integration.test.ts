@@ -5,7 +5,7 @@ import { PostgresUserRepository } from "../../../repositories/postgresql/user.re
 import { PostgresAccountSecurityRepository } from "../../../repositories/postgresql/account.security.repo";
 import { PostgresActionTokenRepository } from "../../../repositories/postgresql/action.token.repo";
 import { PostgresMagicLinkRepository } from "../../../repositories/postgresql/magic.link.repo";
-import { RecoveryDelivery } from "../../../core/types";
+import { EmailVerificationDelivery, RecoveryDelivery } from "../../../core/types";
 import { ActionTokenPurpose, DuplicateUserError } from "../../../repositories/contracts";
 import { createAuthManager } from "../../../core/auth.manager";
 import { PostgresAdapter } from "./adapter";
@@ -1123,6 +1123,265 @@ integrationDescribe("PostgreSQL adapter integration", () => {
       } finally {
         await auth.disconnectDB();
       }
+    });
+
+    // Email verification shares the action token store with recovery.
+    describe("email verification", () => {
+      const verificationPurposes = ["password_recovery", "email_verification"];
+      const expiresAt = () => new Date(Date.now() + 60_000);
+
+      const verificationConnectOptions = {
+        ...connectOptions,
+        accountSecuritySchema: schema,
+        accountSecurityTableName: accountSecurityTable
+      };
+
+      function verifyingRepo(): PostgresActionTokenRepository {
+        return new PostgresActionTokenRepository(
+          schema,
+          actionTokenTable,
+          pool,
+          schema,
+          userTable,
+          undefined,
+          undefined,
+          schema,
+          accountSecurityTable
+        );
+      }
+
+      async function stateOf(
+        userId: string
+      ): Promise<{ status: string; email_verified_at: Date | null }> {
+        const { rows } = await pool.query<{ status: string; email_verified_at: Date | null }>(
+          `SELECT status, email_verified_at FROM ${schema}.${accountSecurityTable} WHERE user_id = $1`,
+          [userId]
+        );
+        return rows[0];
+      }
+
+      async function userWithState(label: string, status: string): Promise<string> {
+        const userId = await createUser(label);
+        await pool.query(
+          `INSERT INTO ${schema}.${accountSecurityTable} (user_id, status) VALUES ($1, $2)`,
+          [userId, status]
+        );
+        return userId;
+      }
+
+      async function issue(userId: string, selector: string): Promise<void> {
+        const token = await verifyingRepo().createSuperseding({
+          userId,
+          purpose: "email_verification",
+          selector,
+          tokenHash: "h",
+          expiresAt: expiresAt()
+        });
+        expect(token).not.toBeNull();
+      }
+
+      it("keeps a database migrated only for recovery starting while verification is off", async () => {
+        await createActionTokenTable();
+        await createAccountSecurityTable();
+
+        const db = await initPostgres({
+          ...verificationConnectOptions,
+          authTypes: ["credentials", "recovery"],
+          accountSecurity: true
+        });
+        expect(db.actionTokenRepo).toBeDefined();
+        await db.close();
+      });
+
+      it("refuses to start verification until the purpose constraint is widened", async () => {
+        await createActionTokenTable();
+        await createAccountSecurityTable();
+
+        await expect(
+          initPostgres({
+            ...verificationConnectOptions,
+            authTypes: ["credentials", "emailVerification"],
+            accountSecurity: true
+          })
+        ).rejects.toThrow("that include ('email_verification')");
+      });
+
+      it("starts verification once the constraint permits it", async () => {
+        await createActionTokenTable({ purposeValues: verificationPurposes });
+        await createAccountSecurityTable();
+
+        const db = await initPostgres({
+          ...verificationConnectOptions,
+          authTypes: ["credentials", "emailVerification"],
+          accountSecurity: true
+        });
+        expect(db.actionTokenRepo).toBeDefined();
+        await db.close();
+      });
+
+      it("marks a pending account active and verified in one commit", async () => {
+        await createActionTokenTable({ purposeValues: verificationPurposes });
+        await createAccountSecurityTable();
+        const userId = await userWithState("verify_pending", "pending_email_verification");
+        await issue(userId, "sel-a");
+
+        await expect(
+          verifyingRepo().commitEmailVerification({
+            selector: "sel-a",
+            purpose: "email_verification",
+            userId
+          })
+        ).resolves.toEqual({
+          ok: true,
+          previousStatus: "pending_email_verification",
+          alreadyVerified: false
+        });
+
+        const state = await stateOf(userId);
+        expect(state.status).toBe("active");
+        expect(state.email_verified_at).toBeInstanceOf(Date);
+
+        await expect(
+          verifyingRepo().commitEmailVerification({
+            selector: "sel-a",
+            purpose: "email_verification",
+            userId
+          })
+        ).resolves.toEqual({ ok: false, reason: "already_used" });
+      });
+
+      it("lets exactly one of many concurrent confirmations succeed", async () => {
+        await createActionTokenTable({ purposeValues: verificationPurposes });
+        await createAccountSecurityTable();
+        const userId = await userWithState("verify_race", "pending_email_verification");
+        await issue(userId, "sel-race");
+
+        const outcomes = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            verifyingRepo().commitEmailVerification({
+              selector: "sel-race",
+              purpose: "email_verification",
+              userId
+            })
+          )
+        );
+
+        expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
+      });
+
+      it("refuses a disabled account and leaves the token usable", async () => {
+        await createActionTokenTable({ purposeValues: verificationPurposes });
+        await createAccountSecurityTable();
+        const userId = await userWithState("verify_disabled", "disabled");
+        await issue(userId, "sel-d");
+
+        await expect(
+          verifyingRepo().commitEmailVerification({
+            selector: "sel-d",
+            purpose: "email_verification",
+            userId
+          })
+        ).resolves.toEqual({ ok: false, reason: "not_permitted" });
+
+        const state = await stateOf(userId);
+        expect(state.status).toBe("disabled");
+        expect(state.email_verified_at).toBeNull();
+        const token = await verifyingRepo().findBySelector("sel-d", "email_verification");
+        expect(token?.usedAt).toBeNull();
+      });
+
+      it("rolls back the consume when the account write fails", async () => {
+        await createActionTokenTable({ purposeValues: verificationPurposes });
+        await createAccountSecurityTable();
+        const userId = await userWithState("verify_fail", "pending_email_verification");
+        await issue(userId, "sel-f");
+
+        await pool.query(`
+          CREATE FUNCTION ${schema}.block_verify() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'verification blocked'; END $$
+        `);
+        await pool.query(`
+          CREATE TRIGGER block_verify BEFORE UPDATE ON ${schema}.${accountSecurityTable}
+          FOR EACH ROW EXECUTE FUNCTION ${schema}.block_verify()
+        `);
+
+        const commit = { selector: "sel-f", purpose: "email_verification" as const, userId };
+        await expect(verifyingRepo().commitEmailVerification(commit)).resolves.toEqual({
+          ok: false,
+          reason: "update_failed"
+        });
+        expect((await stateOf(userId)).status).toBe("pending_email_verification");
+
+        await pool.query(`DROP TRIGGER block_verify ON ${schema}.${accountSecurityTable}`);
+        await expect(verifyingRepo().commitEmailVerification(commit)).resolves.toMatchObject({
+          ok: true
+        });
+      });
+
+      it("verifies an account end to end through the public API", async () => {
+        await createActionTokenTable({ purposeValues: verificationPurposes });
+        await createAccountSecurityTable();
+
+        const deliveries: EmailVerificationDelivery[] = [];
+        let delivered!: () => void;
+        const firstDelivery = new Promise<void>((resolve) => {
+          delivered = resolve;
+        });
+
+        const auth = await createAuthManager({
+          adapter: new PostgresAdapter(verificationConnectOptions),
+          authTypes: ["credentials", "emailVerification"],
+          accountSecurity: true,
+          emailVerification: {
+            deliver: (delivery) => {
+              deliveries.push(delivery);
+              delivered();
+            },
+            baseUrl: "https://app.example/verify",
+            requireOnSignup: true,
+            requireVerifiedEmailFor: ["login"]
+          }
+        });
+
+        try {
+          const password = `Rk9!-${randomUUID()}`;
+          const signup = await auth.credentials.signup(
+            "verifyme@example.com",
+            "verifyme",
+            password
+          );
+          expect(signup.httpCode).toBe(201);
+          const userId = signup.success ? signup.data.user.id : "";
+          expect((await stateOf(userId)).status).toBe("pending_email_verification");
+
+          await firstDelivery;
+          expect(new URL(deliveries[0].url as string).searchParams.get("token")).toBe(
+            deliveries[0].token
+          );
+
+          const blocked = await auth.credentials.login("verifyme@example.com", password);
+          expect(blocked.httpCode).toBe(403);
+
+          const confirmed = await auth.emailVerification.confirm(deliveries[0].token);
+          expect(confirmed).toMatchObject({
+            success: true,
+            data: { userId, alreadyVerified: false }
+          });
+
+          const login = await auth.credentials.login("verifyme@example.com", password);
+          expect(login.success).toBe(true);
+
+          const replay = await auth.emailVerification.confirm(deliveries[0].token);
+          expect(replay.httpCode).toBe(400);
+
+          // Already verified: a new request sends nothing.
+          await auth.emailVerification.request("verifyme@example.com");
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          expect(deliveries).toHaveLength(1);
+        } finally {
+          await auth.disconnectDB();
+        }
+      });
     });
   });
 });

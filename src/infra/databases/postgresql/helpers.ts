@@ -211,25 +211,42 @@ function setsMatch(values: readonly string[], expected: readonly string[]): bool
  * values at runtime; this surfaces the misconfiguration at startup instead of leaving it to be
  * discovered during an authentication attempt.
  *
- * The sets must match exactly. A subset means a documented value cannot be stored; a superset
- * means an unsupported one can, which would make the schema contradict what the migration and
- * documentation promise.
+ * By default the sets must match exactly. A subset means a documented value cannot be
+ * stored; a superset means an unsupported one can, which would make the schema contradict
+ * what the migration and documentation promise.
+ *
+ * With `required`, `allowedValues` is instead the ceiling: the column may permit any subset
+ * of `allowedValues` that includes every `required` value. This lets a column grow one value
+ * at a time — a database migrated for one feature keeps starting up when the library learns
+ * a value for a feature it has not enabled — while still rejecting any value the library
+ * does not know.
  */
 export async function validateColumnDomain(
   pool: Pool,
   schema: string,
   table: string,
   column: string,
-  allowedValues: readonly string[]
+  allowedValues: readonly string[],
+  options?: { required?: readonly string[] }
 ): Promise<void> {
+  const required = options?.required;
+  const quote = (values: readonly string[]): string =>
+    values.map((value) => `'${value}'`).join(", ");
+
   const fail = (): never => {
+    const expectation = required
+      ? `restrict '${column}' to values from (${quote(allowedValues)}) that include (${quote(required)})`
+      : `restrict '${column}' to exactly (${quote(allowedValues)})`;
     throw new Error(
-      `[Auth:validateColumnDomain] Table '${schema}.${table}' must restrict '${column}' to exactly (${allowedValues
-        .map((value) => `'${value}'`)
-        .join(
-          ", "
-        )}), using a native enum type or a CHECK constraint of the form '${column} IN (...)'. A constraint permitting any other value, or one combined with another predicate, is rejected.`
+      `[Auth:validateColumnDomain] Table '${schema}.${table}' must ${expectation}, using a native enum type or a CHECK constraint of the form '${column} IN (...)'. A constraint permitting any other value, or one combined with another predicate, is rejected.`
     );
+  };
+
+  const accepts = (values: readonly string[]): boolean => {
+    if (!required) return setsMatch(values, allowedValues);
+    const known = new Set(allowedValues);
+    const found = new Set(values);
+    return values.every((value) => known.has(value)) && required.every((value) => found.has(value));
   };
 
   // A native enum type states the permitted set directly, so prefer it when present.
@@ -253,7 +270,7 @@ export async function validateColumnDomain(
 
   if (enumLabels.rowCount && enumLabels.rowCount > 0) {
     const labels = enumLabels.rows.map((row) => row.enumlabel);
-    if (!setsMatch(labels, allowedValues)) fail();
+    if (!accepts(labels)) fail();
     return;
   }
 
@@ -272,7 +289,7 @@ export async function validateColumnDomain(
 
   const satisfied = constraints.rows.some((row) => {
     const values = readSingleColumnDomain(row.definition, column);
-    return values !== null && setsMatch(values, allowedValues);
+    return values !== null && accepts(values);
   });
 
   if (!satisfied) fail();

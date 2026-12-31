@@ -9,13 +9,17 @@ import { RecoveryDelivery } from "../core/types";
 import { AuthResult, ConfirmRecoveryResult, RequestRecoveryResult } from "../types";
 import { isAuthenticationPermitted } from "../utils/account-status";
 import { PasswordPolicyFailure, checkNewPassword } from "../utils/password-policy";
+import {
+  SELECTOR_BYTES,
+  VERIFIER_BYTES,
+  buildTokenUrl,
+  enforceMinimumDuration,
+  parseActionToken,
+  runAfterResponse
+} from "./action-token.helpers";
 
 /** Every token this service issues or accepts is bound to this purpose. */
 const PURPOSE: ActionTokenPurpose = "password_recovery";
-
-/** Bytes of randomness in each half of the token. 16 identifies, 32 authenticates. */
-const SELECTOR_BYTES = 16;
-const VERIFIER_BYTES = 32;
 
 export const DEFAULT_RECOVERY_TTL_MINUTES = 15;
 export const MIN_RECOVERY_TTL_MINUTES = 5;
@@ -84,7 +88,8 @@ export class RecoveryService {
     private readonly crypto: ICryptoAdapter,
     private readonly logger: IAuditLogger,
     private readonly config: RecoveryServiceConfig,
-    private readonly accountSecurity?: AccountSecurityRepository
+    private readonly accountSecurity?: AccountSecurityRepository,
+    private readonly requireVerifiedEmail = false
   ) {
     this.tokenTtlMs = (config.tokenTtlMinutes ?? DEFAULT_RECOVERY_TTL_MINUTES) * 60 * 1000;
   }
@@ -93,25 +98,26 @@ export class RecoveryService {
    * An account that may not authenticate may not recover either, exactly as it may not
    * rotate its own password. Recovery would otherwise be a way around a `disabled` status.
    */
-  private async isRecoveryBlocked(userId: string): Promise<boolean> {
-    if (!this.accountSecurity) return false;
+  private async recoveryBlockReason(userId: string): Promise<string | null> {
+    if (!this.accountSecurity) return null;
 
     const accountState = await this.accountSecurity.findByUserId(userId);
-    return !accountState || !isAuthenticationPermitted(accountState.status);
-  }
-
-  private async enforceMinimumRequestDuration(startedAt: number): Promise<void> {
-    const elapsed = Date.now() - startedAt;
-    const remaining = RecoveryService.MIN_REQUEST_RESPONSE_TIME_MS - elapsed;
-
-    if (remaining > 0) {
-      await new Promise((resolve) => setTimeout(resolve, remaining));
+    if (!accountState || !isAuthenticationPermitted(accountState.status)) {
+      return "Account status does not permit recovery";
     }
+
+    // Recovery proves control of the mailbox only if the mailbox was proven to be the
+    // user's. With the policy on, an unverified address cannot be used to take the account.
+    if (this.requireVerifiedEmail && !accountState.emailVerifiedAt) {
+      return "Email not verified";
+    }
+
+    return null;
   }
 
   /** The one response every `request()` path returns, padded to the minimum duration. */
   private async acceptedResponse(startedAt: number): Promise<AuthResult<RequestRecoveryResult>> {
-    await this.enforceMinimumRequestDuration(startedAt);
+    await enforceMinimumDuration(startedAt, RecoveryService.MIN_REQUEST_RESPONSE_TIME_MS);
 
     return {
       success: true,
@@ -176,22 +182,8 @@ export class RecoveryService {
     }
 
     const response = await this.acceptedResponse(startedAt);
-    RecoveryService.runAfterResponse(afterResponse);
+    runAfterResponse(afterResponse);
     return response;
-  }
-
-  /**
-   * Run `work` on a later turn of the event loop. `setImmediate` waits until the caller's
-   * code after `await request()` has run, however many async layers sit between, so even a
-   * synchronous audit sink or delivery callback cannot hold up the result. Errors are dropped
-   * here; every piece of work passed in reports its own failures.
-   */
-  private static runAfterResponse(work: () => void | Promise<void>): void {
-    setImmediate(() => {
-      void Promise.resolve()
-        .then(work)
-        .catch(() => {});
-    });
   }
 
   /**
@@ -204,12 +196,13 @@ export class RecoveryService {
     options?: { correlationId?: string }
   ): Promise<void> {
     try {
-      if (await this.isRecoveryBlocked(user.id)) {
+      const blockReason = await this.recoveryBlockReason(user.id);
+      if (blockReason) {
         this.logger.audit({
           type: "PASSWORD_RECOVERY_FAILURE",
           userId: user.id,
           email: user.email,
-          metadata: { reason: "Account status does not permit recovery" },
+          metadata: { reason: blockReason },
           correlationId: options?.correlationId
         });
         return;
@@ -257,7 +250,7 @@ export class RecoveryService {
           email: user.email,
           token: `${selector}.${verifier}`,
           ...(this.config.baseUrl
-            ? { url: RecoveryService.buildResetUrl(this.config.baseUrl, `${selector}.${verifier}`) }
+            ? { url: buildTokenUrl(this.config.baseUrl, { token: `${selector}.${verifier}` }) }
             : {}),
           expiresAt,
           ...(options?.correlationId ? { correlationId: options.correlationId } : {})
@@ -316,29 +309,6 @@ export class RecoveryService {
     }
   }
 
-  /** Build a reset URL, setting `token` via searchParams so existing query params survive. */
-  private static buildResetUrl(baseUrl: string, token: string): string {
-    const url = new URL(baseUrl);
-    url.searchParams.set("token", token);
-    return url.toString();
-  }
-
-  /**
-   * A token is `selector.verifier`. Splitting on the first separator only means a verifier
-   * that somehow contains one cannot change which row is looked up.
-   */
-  private parseToken(token: string): { selector: string; verifier: string } | null {
-    if (!token) return null;
-
-    const separator = token.indexOf(".");
-    if (separator <= 0 || separator === token.length - 1) return null;
-
-    return {
-      selector: token.slice(0, separator),
-      verifier: token.slice(separator + 1)
-    };
-  }
-
   private rejectToken(
     reason: string,
     options?: { correlationId?: string },
@@ -377,7 +347,7 @@ export class RecoveryService {
     }
   ): Promise<AuthResult<ConfirmRecoveryResult>> {
     try {
-      const parsed = this.parseToken(token);
+      const parsed = parseActionToken(token);
       if (!parsed) {
         return this.rejectToken("Malformed token", options);
       }
@@ -403,10 +373,11 @@ export class RecoveryService {
         return this.rejectToken("Token mismatch", options, record.userId);
       }
 
-      if (await this.isRecoveryBlocked(record.userId)) {
+      const blockReason = await this.recoveryBlockReason(record.userId);
+      if (blockReason) {
         // Denied before consuming, so the token is left untouched, and answered with the
         // same response as a bad token so nothing about the account's status is revealed.
-        return this.rejectToken("Account status does not permit recovery", options, record.userId);
+        return this.rejectToken(blockReason, options, record.userId);
       }
 
       const user = await this.users.findById(record.userId);

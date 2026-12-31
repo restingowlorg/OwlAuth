@@ -354,4 +354,131 @@ describe("PostgresActionTokenRepository", () => {
       });
     });
   });
+
+  describe("commitEmailVerification", () => {
+    const verifyingRepo = new PostgresActionTokenRepository(
+      "auth",
+      "action_tokens",
+      pool,
+      "auth",
+      "users",
+      undefined,
+      undefined,
+      "auth",
+      "account_security"
+    );
+
+    const commitInput = {
+      selector: "sel",
+      purpose: "email_verification" as const,
+      userId: "42"
+    };
+
+    function sqls(): string[] {
+      return clientQuery.mock.calls.map(([sql]) => sql.replace(/\s+/g, " ").trim());
+    }
+
+    function arrange(state: { status: string; email_verified_at: Date | null } | null): void {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rows: state ? [state] : [] }) // SELECT ... FOR UPDATE
+        .mockResolvedValueOnce({ rowCount: 1 }) // mark verified
+        .mockResolvedValueOnce({ rowCount: 0 }) // retire other tokens
+        .mockResolvedValueOnce(undefined); // COMMIT
+    }
+
+    it("runs every write inside one locked transaction", async () => {
+      arrange({ status: "pending_email_verification", email_verified_at: null });
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: true,
+        previousStatus: "pending_email_verification",
+        alreadyVerified: false
+      });
+
+      const statements = sqls();
+      expect(statements[0]).toBe("BEGIN");
+      expect(statements[1]).toMatch(/pg_advisory_xact_lock/);
+      expect(clientQuery.mock.calls[1][1]).toEqual(["42", "email_verification"]);
+      // The token is bound to the user it was issued for.
+      expect(statements[2]).toMatch(/WHERE selector = \$1 AND purpose = \$2 AND user_id = \$3/);
+      expect(statements[3]).toMatch(/"auth"\."account_security" WHERE user_id = \$1 FOR UPDATE/);
+      expect(statements[4]).toMatch(
+        /SET status = 'active', email_verified_at = COALESCE\(email_verified_at, NOW\(\)\)/
+      );
+      expect(statements[5]).toMatch(/WHERE user_id = \$1 AND purpose = \$2 AND used_at IS NULL/);
+      expect(statements[6]).toBe("COMMIT");
+      expect(clientRelease).toHaveBeenCalled();
+    });
+
+    it("reports an account that was already verified", async () => {
+      arrange({ status: "active", email_verified_at: new Date() });
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: true,
+        previousStatus: "active",
+        alreadyVerified: true
+      });
+    });
+
+    it.each([
+      ["a disabled account", { status: "disabled", email_verified_at: null }],
+      ["an account with no state record", null]
+    ])("rolls back for %s", async (_label, state) => {
+      clientQuery
+        .mockResolvedValueOnce(undefined) // BEGIN
+        .mockResolvedValueOnce(undefined) // lock
+        .mockResolvedValueOnce({ rowCount: 1 }) // consume
+        .mockResolvedValueOnce({ rows: state ? [state] : [] }); // SELECT
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "not_permitted"
+      });
+      expect(sqls()).toContain("ROLLBACK");
+      expect(sqls()).not.toContain("COMMIT");
+      expect(sqls().some((sql) => sql.includes("SET status"))).toBe(false);
+    });
+
+    it("reports a spent token as already_used", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ rowCount: 0 });
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "already_used"
+      });
+      expect(sqls()).toContain("ROLLBACK");
+    });
+
+    it("rolls back the consume when the account write fails", async () => {
+      clientQuery
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ rowCount: 1 })
+        .mockResolvedValueOnce({
+          rows: [{ status: "pending_email_verification", email_verified_at: null }]
+        })
+        .mockRejectedValueOnce(new Error("connection terminated"));
+
+      await expect(verifyingRepo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "update_failed"
+      });
+      expect(sqls()).toContain("ROLLBACK");
+      expect(sqls()).not.toContain("COMMIT");
+    });
+
+    it("fails without touching anything when no account security table was configured", async () => {
+      await expect(repo.commitEmailVerification(commitInput)).resolves.toEqual({
+        ok: false,
+        reason: "update_failed"
+      });
+      expect(connect).not.toHaveBeenCalled();
+    });
+  });
 });

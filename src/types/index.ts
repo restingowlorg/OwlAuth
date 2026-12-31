@@ -41,3 +41,16 @@ export type VerifyMagicLinkResult = {
 export type ConsumeMagicLinkResult = {
   userId: UserId;
 };
+
+/**
+ * Verification requests carry no data back, for the same reason as recovery requests: the
+ * response is identical whether or not the address belongs to an account. The token reaches
+ * the application through the `emailVerification.deliver` callback instead.
+ */
+export type RequestEmailVerificationResult = null;
+
+export type ConfirmEmailVerificationResult = {
+  userId: UserId;
+  /** True when the account was already verified before this token was used. */
+  alreadyVerified: boolean;
+};

@@ -3,14 +3,15 @@ import { IAuditLogger } from "../infra/security/types";
 import { AuthService } from "../services/auth.service";
 import { AuthDB } from "../repositories/contracts";
 import { AuthOptions, AuthType, IAuthMethods } from "../core/types";
-import { IAuthStrategy, Mutable } from "./types";
+import { IAuthStrategy, Mutable, StrategyContext } from "./types";
 
 export class CredentialsAuthStrategy implements IAuthStrategy {
   register(
     target: Mutable<Partial<IAuthMethods>>,
     db: AuthDB,
     options: AuthOptions<AuthType>,
-    logger: IAuditLogger
+    logger: IAuditLogger,
+    context?: StrategyContext
   ): void {
     const cryptoAdapter = options.cryptoAdapter || new BcryptAdapter();
 
@@ -24,7 +25,17 @@ export class CredentialsAuthStrategy implements IAuthStrategy {
       logger,
       options.usernameValidator,
       db.magicLinkRepo,
-      accountSecurityRepo
+      accountSecurityRepo,
+      accountSecurityRepo && context
+        ? {
+            requireVerifiedEmailFor: context.requireVerifiedEmailFor,
+            requireOnSignup: context.requireOnSignup,
+            issueForNewAccount: context.emailVerification
+              ? (user, correlationId) =>
+                  context.emailVerification?.issueForNewAccount(user, correlationId)
+              : undefined
+          }
+        : undefined
     );
 
     target.credentials = {

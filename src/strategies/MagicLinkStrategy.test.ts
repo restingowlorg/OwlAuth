@@ -66,7 +66,8 @@ describe("MagicLinkAuthStrategy", () => {
         expect.anything(),
         mockLogger,
         undefined,
-        expected
+        expected,
+        false
       );
     }
 
@@ -83,6 +84,32 @@ describe("MagicLinkAuthStrategy", () => {
 
       expectRepoPassed(accountSecurityRepo);
     });
+
+    it.each([
+      [["magicLink"], true],
+      [["login", "recovery"], false]
+    ] as const)(
+      "passes the verified-email policy %j as %p",
+      (requireVerifiedEmailFor, expected) => {
+        strategy.register(
+          {},
+          { ...mockDb, accountSecurityRepo },
+          { ...mockOptions, accountSecurity: true },
+          mockLogger,
+          { requireVerifiedEmailFor, requireOnSignup: false }
+        );
+
+        expect(MagicLinkService).toHaveBeenCalledWith(
+          mockDb.userRepo,
+          mockDb.magicLinkRepo,
+          expect.anything(),
+          mockLogger,
+          undefined,
+          accountSecurityRepo,
+          expected
+        );
+      }
+    );
 
     // A custom adapter may return a repository regardless of configuration. Enforcement
     // must still follow the option, otherwise policy switches on without being asked for.
