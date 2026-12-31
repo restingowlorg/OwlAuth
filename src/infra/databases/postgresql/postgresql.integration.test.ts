@@ -561,7 +561,7 @@ integrationDescribe("PostgreSQL adapter integration", () => {
 
       await expect(
         initPostgres({ ...connectOptions, authTypes: ["credentials", "recovery"] })
-      ).rejects.toThrow("must restrict 'purpose' to exactly");
+      ).rejects.toThrow("must restrict 'purpose' to values from");
     });
 
     it("rejects a purpose constraint that permits an unknown purpose", async () => {
@@ -569,7 +569,7 @@ integrationDescribe("PostgreSQL adapter integration", () => {
 
       await expect(
         initPostgres({ ...connectOptions, authTypes: ["credentials", "recovery"] })
-      ).rejects.toThrow("must restrict 'purpose' to exactly");
+      ).rejects.toThrow("must restrict 'purpose' to values from");
     });
 
     // The acceptance criterion the whole design rests on, against a real database: of many
