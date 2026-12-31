@@ -85,7 +85,7 @@ describe("RecoveryService", () => {
 
   function build(
     config: Partial<RecoveryServiceConfig> = {},
-    extras: { withAccountSecurity?: boolean } = {}
+    extras: { withAccountSecurity?: boolean; requireVerifiedEmail?: boolean } = {}
   ): RecoveryService {
     return new RecoveryService(
       users,
@@ -93,7 +93,8 @@ describe("RecoveryService", () => {
       crypto,
       logger,
       { deliver, ...config },
-      extras.withAccountSecurity ? accountSecurity : undefined
+      extras.withAccountSecurity ? accountSecurity : undefined,
+      extras.requireVerifiedEmail
     );
   }
 
@@ -130,6 +131,7 @@ describe("RecoveryService", () => {
         .mockImplementation((input) => Promise.resolve(storedToken(input))),
       findBySelector: jest.fn().mockResolvedValue(storedToken()),
       consume: jest.fn().mockResolvedValue(true),
+      commitEmailVerification: jest.fn(),
       invalidateByUserId: jest.fn().mockResolvedValue(true),
       commitRecovery: jest
         .fn<
@@ -433,6 +435,46 @@ describe("RecoveryService", () => {
         await flushBackground();
 
         expect(deliver).toHaveBeenCalled();
+      });
+
+      describe("when recovery requires a verified email", () => {
+        const policy = { withAccountSecurity: true, requireVerifiedEmail: true };
+
+        it("issues nothing for an unverified address, with the same response", async () => {
+          const result = await build({}, policy).request(EMAIL);
+
+          expect(result).toEqual(ACCEPTED);
+          await flushBackground();
+          expect(actionTokens.createSuperseding).not.toHaveBeenCalled();
+          expect(deliver).not.toHaveBeenCalled();
+          expect(logger.audit).toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "PASSWORD_RECOVERY_FAILURE",
+              metadata: { reason: "Email not verified" }
+            })
+          );
+        });
+
+        it("issues a token for a verified address", async () => {
+          accountSecurity.findByUserId.mockResolvedValue({
+            userId: USER.id,
+            status: "active",
+            emailVerifiedAt: new Date(),
+            updatedAt: new Date()
+          });
+
+          await build({}, policy).request(EMAIL);
+          await flushBackground();
+
+          expect(deliver).toHaveBeenCalled();
+        });
+
+        it("refuses an outstanding token for an unverified address before spending it", async () => {
+          const result = await build({}, policy).confirm(TOKEN, NEW_PASSWORD);
+
+          expect(result).toEqual(INVALID_TOKEN);
+          expect(actionTokens.commitRecovery).not.toHaveBeenCalled();
+        });
       });
     });
 

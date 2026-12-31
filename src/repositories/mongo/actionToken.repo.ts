@@ -3,10 +3,12 @@ import {
   ActionToken,
   ActionTokenPurpose,
   ActionTokenRepository,
+  EmailVerificationCommitOutcome,
   RecoveryCommitOutcome,
   UserId
 } from "../contracts";
 import {
+  IMongoAccountSecurityDoc,
   IMongoActionTokenDoc,
   IMongoMagicLinkDoc,
   IMongoUserDoc
@@ -29,7 +31,8 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
   constructor(
     collection: Collection<IMongoActionTokenDoc>,
     private readonly userCollection: Collection<IMongoUserDoc>,
-    private readonly mlCollection?: Collection<IMongoMagicLinkDoc>
+    private readonly mlCollection?: Collection<IMongoMagicLinkDoc>,
+    private readonly accountSecurityCollection?: Collection<IMongoAccountSecurityDoc>
   ) {
     this.collection = collection;
   }
@@ -331,6 +334,85 @@ export class MongoActionTokenRepo implements ActionTokenRepository {
     }
 
     return { ok: true, magicLinksInvalidated: this.mlCollection !== undefined };
+  }
+
+  /**
+   * Consume → mark the account verified → retire the user's other verification tokens.
+   *
+   * Each write is a single-document atomic update. The account update is conditional on the
+   * status being `pending_email_verification` or `active`, so a `disabled` account, or one
+   * disabled between the token check and this write, is never marked verified. An existing
+   * `email_verified_at` is kept. If the account update does not apply or fails, the token is
+   * put back so the user can retry; that restore is best-effort, as in `commitRecovery`.
+   */
+  async commitEmailVerification(input: {
+    selector: string;
+    purpose: ActionTokenPurpose;
+    userId: UserId;
+  }): Promise<EmailVerificationCommitOutcome> {
+    const accountSecurity = this.accountSecurityCollection;
+    const userObjectId = MongoActionTokenRepo.parseUserId(input.userId);
+    if (!accountSecurity || !userObjectId) return { ok: false, reason: "update_failed" };
+
+    const now = new Date();
+
+    let token: IMongoActionTokenDoc | null;
+    try {
+      token = await this.collection.findOneAndUpdate(
+        {
+          selector: input.selector,
+          purpose: input.purpose,
+          user_id: userObjectId,
+          used_at: null,
+          expires_at: { $gt: now }
+        },
+        { $set: { used_at: now, updated_at: now } },
+        { returnDocument: "before" }
+      );
+    } catch {
+      return { ok: false, reason: "update_failed" };
+    }
+    if (!token) return { ok: false, reason: "already_used" };
+
+    let before: IMongoAccountSecurityDoc | null;
+    try {
+      before = await accountSecurity.findOneAndUpdate(
+        { user_id: userObjectId, status: { $in: ["pending_email_verification", "active"] } },
+        [
+          {
+            $set: {
+              status: "active",
+              email_verified_at: { $ifNull: ["$email_verified_at", now] },
+              updated_at: now
+            }
+          }
+        ],
+        { returnDocument: "before" }
+      );
+    } catch {
+      await this.restoreToken(input.selector, input.purpose, now);
+      return { ok: false, reason: "update_failed" };
+    }
+
+    if (!before) {
+      await this.restoreToken(input.selector, input.purpose, now);
+      return { ok: false, reason: "not_permitted" };
+    }
+
+    try {
+      await this.collection.updateMany(
+        { user_id: userObjectId, purpose: input.purpose, used_at: null },
+        { $set: { used_at: now, updated_at: now } }
+      );
+    } catch {
+      // Housekeeping: the account is verified, so the remaining tokens have nothing to do.
+    }
+
+    return {
+      ok: true,
+      previousStatus: before.status as "pending_email_verification" | "active",
+      alreadyVerified: before.email_verified_at !== null && before.email_verified_at !== undefined
+    };
   }
 
   /**

@@ -1444,6 +1444,215 @@ describe("AuthService", () => {
     });
 
     // An account that may not authenticate may not rotate its own credentials either.
+    describe("email verification", () => {
+      let issueForNewAccount: jest.Mock;
+
+      function serviceWith(verification: {
+        requireVerifiedEmailFor?: ("login" | "magicLink" | "recovery")[];
+        requireOnSignup?: boolean;
+      }): AuthService {
+        return new AuthService(
+          mockUserRepo,
+          mockCrypto,
+          mockLogger,
+          undefined,
+          mockMagicRepo,
+          mockAccountSecurityRepo,
+          {
+            requireVerifiedEmailFor: verification.requireVerifiedEmailFor ?? [],
+            requireOnSignup: verification.requireOnSignup ?? false,
+            issueForNewAccount
+          }
+        );
+      }
+
+      beforeEach(() => {
+        issueForNewAccount = jest.fn();
+      });
+
+      describe("signup", () => {
+        it("creates a pending account and sends a token when requireOnSignup is set", async () => {
+          arrangeSuccessfulSignup();
+          mockAccountSecurityRepo.create.mockResolvedValue(
+            buildRecord("pending_email_verification")
+          );
+
+          const result = await serviceWith({ requireOnSignup: true }).signup(
+            existingUser.email,
+            existingUser.username,
+            "Password123!",
+            { correlationId: "s-1" }
+          );
+
+          expect(result.httpCode).toBe(201);
+          // eslint-disable-next-line @typescript-eslint/unbound-method
+          expect(mockAccountSecurityRepo.create).toHaveBeenCalledWith({
+            userId: existingUser.id,
+            status: "pending_email_verification",
+            emailVerifiedAt: null
+          });
+          expect(issueForNewAccount).toHaveBeenCalledWith(
+            { id: existingUser.id, email: existingUser.email, username: existingUser.username },
+            "s-1"
+          );
+        });
+
+        it("keeps signups active and sends nothing when requireOnSignup is off", async () => {
+          arrangeSuccessfulSignup();
+          mockAccountSecurityRepo.create.mockResolvedValue(buildRecord("active"));
+
+          await serviceWith({ requireOnSignup: false }).signup(
+            existingUser.email,
+            existingUser.username,
+            "Password123!"
+          );
+
+          // eslint-disable-next-line @typescript-eslint/unbound-method
+          expect(mockAccountSecurityRepo.create).toHaveBeenCalledWith(
+            expect.objectContaining({ status: "active" })
+          );
+          expect(issueForNewAccount).not.toHaveBeenCalled();
+        });
+
+        it("sends no token when provisioning fails", async () => {
+          arrangeSuccessfulSignup();
+          mockAccountSecurityRepo.create.mockRejectedValue(new Error("insert failed"));
+
+          const result = await serviceWith({ requireOnSignup: true }).signup(
+            existingUser.email,
+            existingUser.username,
+            "Password123!"
+          );
+
+          expect(result.httpCode).toBe(500);
+          expect(issueForNewAccount).not.toHaveBeenCalled();
+        });
+
+        it("provisions a retried signup as pending and sends a token", async () => {
+          arrangeSuccessfulSignup();
+          mockUserRepo.findByEmail.mockResolvedValue({
+            id: existingUser.id,
+            email: existingUser.email,
+            username: existingUser.username
+          });
+          mockUserRepo.findWithPasswordById.mockResolvedValue(existingUser);
+          mockCrypto.verifyPassword.mockResolvedValue(true);
+          mockAccountSecurityRepo.findByUserId.mockResolvedValue(null);
+          mockAccountSecurityRepo.create.mockResolvedValue(
+            buildRecord("pending_email_verification")
+          );
+
+          const result = await serviceWith({ requireOnSignup: true }).signup(
+            existingUser.email,
+            existingUser.username,
+            "Password123!"
+          );
+
+          expect(result.httpCode).toBe(409);
+          // eslint-disable-next-line @typescript-eslint/unbound-method
+          expect(mockAccountSecurityRepo.create).toHaveBeenCalledWith(
+            expect.objectContaining({ status: "pending_email_verification" })
+          );
+          expect(issueForNewAccount).toHaveBeenCalledTimes(1);
+        });
+      });
+
+      describe("login", () => {
+        beforeEach(() => {
+          mockUserRepo.findWithPasswordByEmail.mockResolvedValue(existingUser);
+          mockCrypto.verifyPassword.mockResolvedValue(true);
+        });
+
+        it("refuses an unverified account with a distinct 403 when the policy requires it", async () => {
+          mockAccountSecurityRepo.findByUserId.mockResolvedValue(
+            buildRecord("pending_email_verification")
+          );
+
+          const result = await serviceWith({ requireVerifiedEmailFor: ["login"] }).login(
+            existingUser.email,
+            "Password123!"
+          );
+
+          expect(result).toEqual({
+            success: false,
+            data: undefined,
+            message: "Email address not verified.",
+            httpCode: 403
+          });
+          // eslint-disable-next-line @typescript-eslint/unbound-method
+          expect(mockLogger.audit).toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "LOGIN_FAILURE",
+              metadata: { reason: "Email not verified" }
+            })
+          );
+        });
+
+        // Only someone who knows the password learns the address is unverified.
+        it("answers a wrong password with the generic 401, not the 403", async () => {
+          mockCrypto.verifyPassword.mockResolvedValue(false);
+
+          const result = await serviceWith({ requireVerifiedEmailFor: ["login"] }).login(
+            existingUser.email,
+            "WrongPassword!"
+          );
+
+          expect(result.httpCode).toBe(401);
+          expect(result.message).toBe("Invalid credentials.");
+        });
+
+        it("refuses an active account that has never verified", async () => {
+          mockAccountSecurityRepo.findByUserId.mockResolvedValue(buildRecord("active"));
+
+          const result = await serviceWith({ requireVerifiedEmailFor: ["login"] }).login(
+            existingUser.email,
+            "Password123!"
+          );
+
+          expect(result.httpCode).toBe(403);
+        });
+
+        it("allows a verified account", async () => {
+          mockAccountSecurityRepo.findByUserId.mockResolvedValue({
+            ...buildRecord("active"),
+            emailVerifiedAt: new Date()
+          });
+
+          const result = await serviceWith({ requireVerifiedEmailFor: ["login"] }).login(
+            existingUser.email,
+            "Password123!"
+          );
+
+          expect(result.success).toBe(true);
+        });
+
+        it("keeps a disabled account on the generic 401 even when unverified", async () => {
+          mockAccountSecurityRepo.findByUserId.mockResolvedValue(buildRecord("disabled"));
+
+          const result = await serviceWith({ requireVerifiedEmailFor: ["login"] }).login(
+            existingUser.email,
+            "Password123!"
+          );
+
+          expect(result.httpCode).toBe(401);
+          expect(result.message).toBe("Invalid credentials.");
+        });
+
+        it("allows an unverified account when the policy does not cover login", async () => {
+          mockAccountSecurityRepo.findByUserId.mockResolvedValue(
+            buildRecord("pending_email_verification")
+          );
+
+          const result = await serviceWith({ requireVerifiedEmailFor: ["recovery"] }).login(
+            existingUser.email,
+            "Password123!"
+          );
+
+          expect(result.success).toBe(true);
+        });
+      });
+    });
+
     describe("changePassword", () => {
       beforeEach(() => {
         mockUserRepo.findWithPasswordById.mockResolvedValue(existingUser);

@@ -65,7 +65,8 @@ describe("CredentialsAuthStrategy", () => {
         mockLogger,
         undefined,
         undefined,
-        expected
+        expected,
+        undefined
       );
     }
 

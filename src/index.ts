@@ -9,10 +9,18 @@ export {
   VerifyMagicLinkResult,
   ConsumeMagicLinkResult,
   RequestRecoveryResult,
-  ConfirmRecoveryResult
+  ConfirmRecoveryResult,
+  RequestEmailVerificationResult,
+  ConfirmEmailVerificationResult
 } from "./types/index";
 
-export type { RecoveryDelivery, RecoveryOptions } from "./core/types";
+export type {
+  RecoveryDelivery,
+  RecoveryOptions,
+  EmailVerificationDelivery,
+  EmailVerificationOptions,
+  VerifiedEmailRequirement
+} from "./core/types";
 
 export { MongoAdapter } from "./infra/databases/mongo/adapter";
 export { PostgresAdapter } from "./infra/databases/postgresql/adapter";

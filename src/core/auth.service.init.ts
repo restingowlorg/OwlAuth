@@ -3,7 +3,11 @@ import { AuthDB } from "../repositories/contracts";
 import { CredentialsAuthStrategy } from "../strategies/CredentialsStrategy";
 import { MagicLinkAuthStrategy } from "../strategies/MagicLinkStrategy";
 import { RecoveryAuthStrategy } from "../strategies/RecoveryStrategy";
-import { IAuthStrategy, Mutable } from "../strategies/types";
+import {
+  EmailVerificationAuthStrategy,
+  buildEmailVerificationService
+} from "../strategies/EmailVerificationStrategy";
+import { IAuthStrategy, Mutable, StrategyContext } from "../strategies/types";
 import { AuthOptions, AuthType, IAuthMethods } from "./types";
 import { zxcvbnOptions } from "@zxcvbn-ts/core";
 import * as zxcvbnCommonPackage from "@zxcvbn-ts/language-common";
@@ -12,7 +16,8 @@ import * as zxcvbnEnPackage from "@zxcvbn-ts/language-en";
 const authStrategies: Record<AuthType, IAuthStrategy> = {
   credentials: new CredentialsAuthStrategy(),
   magicLink: new MagicLinkAuthStrategy(),
-  recovery: new RecoveryAuthStrategy()
+  recovery: new RecoveryAuthStrategy(),
+  emailVerification: new EmailVerificationAuthStrategy()
 };
 
 let isZxcvbnConfigured = false;
@@ -63,12 +68,31 @@ export function initAuthServices(
     customMaskingKeys: options.customMaskingKeys
   });
 
+  // A verification policy without the flow would refuse accounts that have no way to
+  // become verified, so configuring one without the other is a startup error.
+  const emailVerificationEnabled = authTypes.includes("emailVerification");
+  if (options.emailVerification && !emailVerificationEnabled) {
+    throw new Error(
+      "[Auth:initAuthServices] 'emailVerification' options were given but \"emailVerification\" " +
+        "is not in authTypes. Add it, or remove the options: a verified-email policy without " +
+        "the flow would lock out accounts that cannot verify."
+    );
+  }
+
   auditor.info(`Initializing auth services for types: ${authTypes.join(", ")}`);
+
+  const context: StrategyContext = emailVerificationEnabled
+    ? {
+        emailVerification: buildEmailVerificationService(db, options, auditor),
+        requireVerifiedEmailFor: options.emailVerification?.requireVerifiedEmailFor ?? [],
+        requireOnSignup: options.emailVerification?.requireOnSignup === true
+      }
+    : { requireVerifiedEmailFor: [], requireOnSignup: false };
 
   for (const type of authTypes) {
     const strategy = authStrategies[type];
     if (strategy) {
-      strategy.register(result, db, options, auditor);
+      strategy.register(result, db, options, auditor, context);
     }
   }
 

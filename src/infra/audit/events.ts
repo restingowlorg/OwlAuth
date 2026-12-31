@@ -20,7 +20,7 @@ export type AuthAuditOutcome = "success" | "failure";
  * Every event type OwlAuth can emit, with its category and outcome. Each type has exactly
  * one outcome, so a sink can act on `type` alone without also checking `outcome`.
  *
- * Types for recovery, email verification, OIDC identity linking and authenticator changes
+ * Types for OIDC identity linking and authenticator changes
  * are reserved so that sinks can be written against the full catalogue now; they are
  * emitted once the corresponding flows ship.
  */

@@ -21,6 +21,7 @@ import {
 } from "./helpers";
 import { InitPostgresOptions } from "./types";
 import { BaseAuthOptions } from "../../../core/types";
+import { enabledActionTokenPurposes } from "../../../utils/action-token-purposes";
 
 /**
  * Initialize PostgreSQL connection and repositories
@@ -181,7 +182,8 @@ export async function initPostgres(
     // Action token table validations (only for the flows that issue them)
     let actionTokenRepo: PostgresActionTokenRepository | undefined;
 
-    if (authTypes?.includes("recovery")) {
+    const purposes = enabledActionTokenPurposes(authTypes);
+    if (purposes.length > 0) {
       const actionTokenTable = actionTokenTableName ?? "action_tokens";
       const qualifiedActionTokenTable = `${actionTokenSchema}.${actionTokenTable}`;
 
@@ -205,13 +207,16 @@ export async function initPostgres(
         // shadow another.
         validateUniqueColumn(pool, actionTokenSchema, actionTokenTable, "selector"),
         // Without this constraint the column accepts any string, so a token could be
-        // stored under a purpose OwlAuth never honours.
+        // stored under a purpose OwlAuth never honours. It must permit every purpose the
+        // enabled flows issue, and nothing OwlAuth does not know. A database migrated only for
+        // recovery therefore keeps starting up until email verification is turned on.
         validateColumnDomain(
           pool,
           actionTokenSchema,
           actionTokenTable,
           "purpose",
-          ACTION_TOKEN_PURPOSES
+          ACTION_TOKEN_PURPOSES,
+          { required: purposes }
         ),
         validateForeignKey(
           pool,
@@ -231,7 +236,9 @@ export async function initPostgres(
         userSchema,
         userTableName,
         resolvedMagicTable ? resolvedMagicSchema : undefined,
-        resolvedMagicTable
+        resolvedMagicTable,
+        accountSecurityRepo ? accountSecuritySchema : undefined,
+        accountSecurityRepo ? (accountSecurityTableName ?? "account_security") : undefined
       );
     }
 

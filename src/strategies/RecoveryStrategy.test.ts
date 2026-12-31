@@ -213,7 +213,8 @@ describe("RecoveryAuthStrategy", () => {
         expect.anything(),
         mockLogger,
         expect.anything(),
-        expectedAccountSecurity
+        expectedAccountSecurity,
+        false
       );
     }
 
@@ -227,6 +228,32 @@ describe("RecoveryAuthStrategy", () => {
 
       expectAccountSecurity(accountSecurityRepo);
     });
+
+    it.each([
+      [["recovery"], true],
+      [["login", "magicLink"], false]
+    ] as const)(
+      "passes the verified-email policy %j as %p",
+      (requireVerifiedEmailFor, expected) => {
+        strategy.register(
+          {},
+          { ...mockDb, accountSecurityRepo },
+          { ...mockOptions, accountSecurity: true },
+          mockLogger,
+          { requireVerifiedEmailFor, requireOnSignup: false }
+        );
+
+        expect(RecoveryService).toHaveBeenCalledWith(
+          mockDb.userRepo,
+          mockDb.actionTokenRepo,
+          expect.anything(),
+          mockLogger,
+          expect.anything(),
+          accountSecurityRepo,
+          expected
+        );
+      }
+    );
 
     // A custom adapter may return a repository regardless of configuration. Enforcement
     // must still follow the option, otherwise policy switches on without being asked for.

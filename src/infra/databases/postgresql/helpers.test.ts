@@ -291,6 +291,72 @@ describe("validateColumnDomain", () => {
     });
   });
 
+  // Action token purposes grow one feature at a time: the column must permit the enabled
+  // purposes and nothing the library does not know, but need not permit every known one.
+  describe("with required values", () => {
+    const known = ["password_recovery", "email_verification"];
+
+    function callRequired(required: string[]): Promise<void> {
+      return validateColumnDomain(pool, "public", "action_tokens", "purpose", known, {
+        required
+      });
+    }
+
+    it("accepts a database migrated only for recovery while only recovery is enabled", async () => {
+      (pool.query as jest.Mock).mockResolvedValue({
+        rows: [{ definition: "CHECK ((purpose = 'password_recovery'::text))" }]
+      });
+
+      await expect(callRequired(["password_recovery"])).resolves.toBeUndefined();
+    });
+
+    it("rejects that database once email verification is enabled", async () => {
+      (pool.query as jest.Mock).mockResolvedValue({
+        rows: [{ definition: "CHECK ((purpose = 'password_recovery'::text))" }]
+      });
+
+      await expect(callRequired(["password_recovery", "email_verification"])).rejects.toThrow(
+        "must restrict 'purpose' to values from ('password_recovery', 'email_verification') " +
+          "that include ('password_recovery', 'email_verification')"
+      );
+    });
+
+    it("accepts the widened constraint", async () => {
+      (pool.query as jest.Mock).mockResolvedValue({
+        rows: [
+          {
+            definition:
+              "CHECK ((purpose = ANY (ARRAY['password_recovery'::text, 'email_verification'::text])))"
+          }
+        ]
+      });
+
+      await expect(callRequired(["email_verification"])).resolves.toBeUndefined();
+    });
+
+    it("rejects a constraint permitting a purpose the library does not know", async () => {
+      (pool.query as jest.Mock).mockResolvedValue({
+        rows: [
+          {
+            definition:
+              "CHECK ((purpose = ANY (ARRAY['password_recovery'::text, 'email_change'::text])))"
+          }
+        ]
+      });
+
+      await expect(callRequired(["password_recovery"])).rejects.toThrow("must restrict");
+    });
+
+    it("applies the same rule to a native enum", async () => {
+      (pool.query as jest.Mock).mockResolvedValueOnce({
+        rowCount: 1,
+        rows: [{ enumlabel: "password_recovery" }]
+      });
+
+      await expect(callRequired(["password_recovery"])).resolves.toBeUndefined();
+    });
+  });
+
   // A native enum states the permitted set directly, so no CHECK constraint is needed.
   describe("native enum columns", () => {
     function mockEnumLabels(labels: string[]): void {

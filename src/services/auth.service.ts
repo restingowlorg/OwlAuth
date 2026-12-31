@@ -9,6 +9,8 @@ import {
   DuplicateUserError
 } from "../repositories/contracts";
 import { isAuthenticationPermitted } from "../utils/account-status";
+import { isVerifiedEmailRequired } from "../utils/email-verification-policy";
+import { VerifiedEmailRequirement } from "../core/types";
 import {
   MAX_PASSWORD_LENGTH,
   PasswordPolicyFailure,
@@ -69,6 +71,16 @@ const PASSWORD_CHANGE_POLICY_FAILURES: Record<PasswordPolicyFailure, PolicyRespo
   }
 };
 
+/** How signup and login take part in email verification. Absent means not at all. */
+export type AuthServiceEmailVerification = {
+  /** Flows refused for an unverified email; only `"login"` matters here. */
+  requireVerifiedEmailFor: readonly VerifiedEmailRequirement[];
+  /** When true, signup provisions `pending_email_verification` and sends a token. */
+  requireOnSignup: boolean;
+  /** Sends a token to a newly created account, after signup has responded. */
+  issueForNewAccount?: (user: SafeUser, correlationId?: string) => void;
+};
+
 export class AuthService {
   constructor(
     private readonly users: UserRepository,
@@ -76,8 +88,20 @@ export class AuthService {
     private readonly logger: IAuditLogger,
     private readonly usernameValidator?: (username: string) => boolean,
     private readonly magicLinks?: MagicLinkRepository,
-    private readonly accountSecurity?: AccountSecurityRepository
+    private readonly accountSecurity?: AccountSecurityRepository,
+    private readonly emailVerification?: AuthServiceEmailVerification
   ) {}
+
+  /** The status a new account is provisioned with. */
+  private initialStatus(): "active" | "pending_email_verification" {
+    return this.emailVerification?.requireOnSignup ? "pending_email_verification" : "active";
+  }
+
+  /** Queue a verification token for a newly provisioned account, when signup requires it. */
+  private sendVerificationIfRequired(user: SafeUser, correlationId?: string): void {
+    if (!this.emailVerification?.requireOnSignup) return;
+    this.emailVerification.issueForNewAccount?.(user, correlationId);
+  }
 
   /**
    * Complete provisioning when a duplicate signup is a genuine retry of one that failed.
@@ -113,7 +137,9 @@ export class AuthService {
     if (existing.email !== email || existing.username !== username) return false;
     if (!ownsAccount) return false;
 
-    return await this.completeProvisioning(existing.id, options?.correlationId);
+    const provisioned = await this.completeProvisioning(existing.id, options?.correlationId);
+    if (provisioned) this.sendVerificationIfRequired(existing, options?.correlationId);
+    return provisioned;
   }
 
   /**
@@ -137,7 +163,7 @@ export class AuthService {
 
       await this.accountSecurity.create({
         userId,
-        status: "active",
+        status: this.initialStatus(),
         emailVerifiedAt: null
       });
 
@@ -357,7 +383,7 @@ export class AuthService {
         try {
           const provisioned = await this.accountSecurity.create({
             userId: user.id,
-            status: "active",
+            status: this.initialStatus(),
             emailVerifiedAt: null
           });
 
@@ -400,6 +426,8 @@ export class AuthService {
         email: user.email,
         correlationId: options?.correlationId
       });
+
+      this.sendVerificationIfRequired(user, options?.correlationId);
 
       return {
         success: true,
@@ -540,6 +568,30 @@ export class AuthService {
             data: undefined,
             message: "Invalid credentials.",
             httpCode: 401
+          };
+        }
+
+        // Reached only with the right password and a status that permits authentication, so
+        // only someone who already knows the password learns the address is unverified.
+        if (
+          isVerifiedEmailRequired(
+            "login",
+            accountState,
+            this.emailVerification?.requireVerifiedEmailFor ?? []
+          )
+        ) {
+          this.logger.audit({
+            type: "LOGIN_FAILURE",
+            userId: user.id,
+            email,
+            metadata: { reason: "Email not verified" },
+            correlationId: options?.correlationId
+          });
+          return {
+            success: false,
+            data: undefined,
+            message: "Email address not verified.",
+            httpCode: 403
           };
         }
       }

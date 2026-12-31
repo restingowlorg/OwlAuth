@@ -1,0 +1,15 @@
+---
+"@restingowlorg/owlauth": minor
+---
+
+Add email verification and a verified-email policy.
+
+New `"emailVerification"` auth type with `auth.emailVerification.request(email, { redirectUrl? })` and `auth.emailVerification.confirm(token)`. It requires `accountSecurity: true`. `request()` returns the same `202` for every address after a minimum wait, and does the account lookup, token write and delivery after it has resolved, as password recovery does. The only error is a `redirectUrl` that is not exactly one of the configured `allowedRedirectUrls` (compared after URL normalisation), rejected with a `400` before any lookup. Tokens are `selector.verifier`. Only a SHA-256 hash of the verifier is stored, bound to the `email_verification` purpose. Tokens are single-use, expire after 60 minutes by default (5–1440), and a new request supersedes earlier ones. The application owns delivery through `emailVerification.deliver`, and rate-limits the resend endpoint (for example with Owl Rate Limiter). No token is sent to an unknown, disabled or already-verified address.
+
+`confirm()` spends the token and marks the account verified in one repository operation (`ActionTokenRepository.commitEmailVerification`). It sets `email_verified_at` (keeping an existing value) and moves `pending_email_verification` to `active`. PostgreSQL does this in one transaction under the per-user advisory lock and rolls back on failure. MongoDB uses a status-conditional single-document write and puts the token back, best-effort, if that write fails. A `disabled` account is never verified and gets the generic invalid-token `400`. Confirmation emits `EMAIL_VERIFIED` and issues no session or token. The `EMAIL_VERIFICATION_REQUESTED`, `EMAIL_VERIFIED` and `EMAIL_VERIFICATION_FAILURE` audit events, previously reserved, are now emitted.
+
+`emailVerification.requireOnSignup: true` makes signup create the account as `pending_email_verification` and send a token in the background. It is off by default, so signups stay `active`. `emailVerification.requireVerifiedEmailFor` (`"login"`, `"magicLink"`, `"recovery"`) refuses accounts whose `email_verified_at` is not set. Login returns `403 Email address not verified.`, only after the password has been verified. Magic links and recovery keep their neutral responses and issue nothing. The policy checks the timestamp rather than the status, so existing `active` accounts are refused until they verify or are backfilled. Setting `emailVerification` without `"emailVerification"` in `authTypes` is a startup error.
+
+PostgreSQL startup validation of `action_tokens.purpose` now requires the constraint to permit every enabled purpose and nothing owlauth does not know, instead of exactly every known purpose. Databases migrated only for recovery keep working. Enabling email verification requires widening the constraint to include `email_verification`; see `docs/migrations/ROOS-36-email-verification.md`. The MongoDB adapter now requires `actionTokenCollectionName` when either recovery or email verification is enabled.
+
+Changing a user's email address is out of scope.

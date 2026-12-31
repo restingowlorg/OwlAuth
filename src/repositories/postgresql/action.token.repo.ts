@@ -3,6 +3,8 @@ import {
   ActionToken,
   ActionTokenPurpose,
   ActionTokenRepository,
+  AccountStatus,
+  EmailVerificationCommitOutcome,
   RecoveryCommitOutcome,
   UserId
 } from "../contracts";
@@ -17,7 +19,9 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
     private readonly userSchemaName: string,
     private readonly userTableName: string,
     private readonly mlSchemaName?: string,
-    private readonly mlTableName?: string
+    private readonly mlTableName?: string,
+    private readonly accountSecuritySchemaName?: string,
+    private readonly accountSecurityTableName?: string
   ) {}
 
   private getTable() {
@@ -31,6 +35,12 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
   private getMlTable(): string | null {
     return this.mlSchemaName && this.mlTableName
       ? `"${this.mlSchemaName}"."${this.mlTableName}"`
+      : null;
+  }
+
+  private getAccountSecurityTable(): string | null {
+    return this.accountSecuritySchemaName && this.accountSecurityTableName
+      ? `"${this.accountSecuritySchemaName}"."${this.accountSecurityTableName}"`
       : null;
   }
 
@@ -278,6 +288,97 @@ export class PostgresActionTokenRepository implements ActionTokenRepository {
       }
       if (stage !== "magic_links") return { ok: false, reason: "password_update_failed" };
       return { ok: false, reason: "revocation_failed" };
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * One transaction under the same advisory lock as `createSuperseding`: consume the token,
+   * lock and check the account-state row, mark it verified, then retire the user's other
+   * verification tokens. The row is read `FOR UPDATE`, so the status check and the write
+   * cannot be separated by a concurrent status change, and the outcome reports exactly the
+   * state this call replaced. Any failure rolls back, leaving the token usable and the
+   * account unchanged.
+   */
+  async commitEmailVerification(input: {
+    selector: string;
+    purpose: ActionTokenPurpose;
+    userId: UserId;
+  }): Promise<EmailVerificationCommitOutcome> {
+    const accountTable = this.getAccountSecurityTable();
+    if (!accountTable) return { ok: false, reason: "update_failed" };
+
+    let client;
+    try {
+      client = await this.pool.connect();
+    } catch {
+      return { ok: false, reason: "update_failed" };
+    }
+
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
+        String(input.userId),
+        input.purpose
+      ]);
+
+      const consumeResult = await client.query(
+        `UPDATE ${this.getTable()}
+         SET used_at = NOW()
+         WHERE selector = $1 AND purpose = $2 AND user_id = $3
+           AND used_at IS NULL AND expires_at > NOW()`,
+        [input.selector, input.purpose, input.userId]
+      );
+      if ((consumeResult.rowCount ?? 0) === 0) {
+        await client.query("ROLLBACK");
+        return { ok: false, reason: "already_used" };
+      }
+
+      const current = await client.query<{
+        status: AccountStatus;
+        email_verified_at: Date | null;
+      }>(`SELECT status, email_verified_at FROM ${accountTable} WHERE user_id = $1 FOR UPDATE`, [
+        input.userId
+      ]);
+      const before = current.rows[0];
+      if (
+        !before ||
+        (before.status !== "pending_email_verification" && before.status !== "active")
+      ) {
+        await client.query("ROLLBACK");
+        return { ok: false, reason: "not_permitted" };
+      }
+
+      await client.query(
+        `UPDATE ${accountTable}
+         SET status = 'active',
+             email_verified_at = COALESCE(email_verified_at, NOW()),
+             updated_at = NOW()
+         WHERE user_id = $1`,
+        [input.userId]
+      );
+
+      await client.query(
+        `UPDATE ${this.getTable()}
+         SET used_at = NOW()
+         WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL`,
+        [input.userId, input.purpose]
+      );
+
+      await client.query("COMMIT");
+      return {
+        ok: true,
+        previousStatus: before.status,
+        alreadyVerified: before.email_verified_at !== null
+      };
+    } catch {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // connection may have been dropped; nothing to roll back
+      }
+      return { ok: false, reason: "update_failed" };
     } finally {
       client.release();
     }

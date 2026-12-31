@@ -32,13 +32,16 @@ export type MagicLinkToken = {
  * credential: it is not a bearer, access, refresh or JWT token, and it grants nothing until
  * it is exchanged through the flow that issued it.
  */
-export type ActionTokenPurpose = "password_recovery";
+export type ActionTokenPurpose = "password_recovery" | "email_verification";
 
 /**
  * Every valid purpose. Kept beside the type so the two cannot drift, and used to validate
  * the datastore constraint that restricts the stored column.
  */
-export const ACTION_TOKEN_PURPOSES: readonly ActionTokenPurpose[] = ["password_recovery"];
+export const ACTION_TOKEN_PURPOSES: readonly ActionTokenPurpose[] = [
+  "password_recovery",
+  "email_verification"
+];
 
 /**
  * A single-use token for a local authentication action.
@@ -75,6 +78,22 @@ export type ActionToken = {
 export type RecoveryCommitOutcome =
   | { ok: true; magicLinksInvalidated: boolean }
   | { ok: false; reason: "already_used" | "password_update_failed" | "revocation_failed" };
+
+/**
+ * Result of an email verification commit, which spans the action token and the account
+ * security record. Every `ok: false` outcome means the account was NOT marked verified.
+ *
+ * - `already_used`  — the token was already spent, superseded or has expired
+ * - `not_permitted` — the account has no state record, or its status may not be verified
+ *                     (for example `disabled`)
+ * - `update_failed` — the account state could not be written
+ *
+ * `previousStatus` is the status before the commit. `alreadyVerified` is true when the
+ * account already had `email_verified_at` set, in which case that timestamp is kept.
+ */
+export type EmailVerificationCommitOutcome =
+  | { ok: true; previousStatus: AccountStatus; alreadyVerified: boolean }
+  | { ok: false; reason: "already_used" | "not_permitted" | "update_failed" };
 
 /**
  * Optional store for single-use action tokens. Required only by the flows that issue them,
@@ -157,6 +176,24 @@ export interface ActionTokenRepository {
     userId: UserId;
     passwordHash: string;
   }): Promise<RecoveryCommitOutcome>;
+
+  /**
+   * Atomically consume an email verification token and mark the account verified: set
+   * `email_verified_at` (kept if already set) and move `pending_email_verification` to
+   * `active`. Any other status, or a missing state record, is `not_permitted` and changes
+   * nothing. The user's other outstanding tokens of this purpose are retired.
+   *
+   * PostgreSQL runs every write in one transaction under the same per-user advisory lock as
+   * `createSuperseding`, and rolls back on any failure. MongoDB consumes the token, then
+   * updates the single account-state document with a status-conditional write, and puts the
+   * token back (best-effort) if that write does not apply. Requires the adapter to have been
+   * given the account security store; without it the outcome is `update_failed`.
+   */
+  commitEmailVerification(input: {
+    selector: string;
+    purpose: ActionTokenPurpose;
+    userId: UserId;
+  }): Promise<EmailVerificationCommitOutcome>;
 }
 
 /**

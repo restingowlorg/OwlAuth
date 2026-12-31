@@ -13,6 +13,7 @@ import {
   InitMongoOptions
 } from "./types";
 import { BaseAuthOptions } from "../../../core/types";
+import { enabledActionTokenPurposes } from "../../../utils/action-token-purposes";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -266,10 +267,10 @@ export async function connectMongo(options: InitMongoOptions & BaseAuthOptions):
 
     // Action token collection (only for the flows that issue them)
     let actionTokenColl: Collection<IMongoActionTokenDoc> | undefined;
-    if (authTypes?.includes("recovery")) {
+    if (enabledActionTokenPurposes(authTypes).length > 0) {
       if (!actionTokenCollectionName) {
         throw new Error(
-          `[Auth:connectMongo] Password recovery requested but 'actionTokenCollectionName' is not provided`
+          `[Auth:connectMongo] Password recovery or email verification requested but 'actionTokenCollectionName' is not provided`
         );
       }
 
@@ -289,7 +290,7 @@ export async function connectMongo(options: InitMongoOptions & BaseAuthOptions):
         ? new MongoAccountSecurityRepo(accountSecurityColl)
         : undefined,
       actionTokenRepo: actionTokenColl
-        ? new MongoActionTokenRepo(actionTokenColl, userColl, magicColl)
+        ? new MongoActionTokenRepo(actionTokenColl, userColl, magicColl, accountSecurityColl)
         : undefined,
       close: async () => {
         await client.close();

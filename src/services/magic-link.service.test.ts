@@ -415,6 +415,76 @@ describe("MagicLinkService", () => {
       (mockCrypto.verifyToken as jest.Mock).mockResolvedValue(true);
     }
 
+    describe("when magic links require a verified email", () => {
+      let policyService: MagicLinkService;
+
+      beforeEach(() => {
+        policyService = new MagicLinkService(
+          mockUserRepo,
+          mockMagicLinkRepo,
+          mockCrypto,
+          mockLogger,
+          undefined,
+          mockAccountSecurityRepo,
+          true
+        );
+      });
+
+      it("mints no link for an unverified address, with the neutral response", async () => {
+        mockUserRepo.findByEmail.mockResolvedValue({ id: "1", email } as unknown as User);
+        mockAccountSecurityRepo.findByUserId.mockResolvedValue(
+          buildRecord("pending_email_verification")
+        );
+
+        const result = await policyService.request(email);
+
+        expect(result).toMatchObject({ success: true, httpCode: 200, data: "" });
+        /* eslint-disable @typescript-eslint/unbound-method */
+        expect(mockMagicLinkRepo.create).not.toHaveBeenCalled();
+        expect(mockLogger.audit).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "MAGIC_LINK_FAILURE",
+            metadata: { reason: "Email not verified" }
+          })
+        );
+        /* eslint-enable @typescript-eslint/unbound-method */
+      });
+
+      it("refuses to consume an outstanding link for an unverified address", async () => {
+        arrangeValidToken();
+        mockAccountSecurityRepo.findByUserId.mockResolvedValue(buildRecord("active"));
+
+        const result = await policyService.consume(token);
+
+        expect(result.httpCode).toBe(401);
+        expect(result.message).toBe("Invalid or expired magic link");
+        // eslint-disable-next-line @typescript-eslint/unbound-method
+        expect(mockMagicLinkRepo.consume).not.toHaveBeenCalled();
+      });
+
+      it("refuses to verify an outstanding link for an unverified address", async () => {
+        arrangeValidToken();
+        mockAccountSecurityRepo.findByUserId.mockResolvedValue(buildRecord("active"));
+
+        const result = await policyService.verify(token);
+
+        expect(result.httpCode).toBe(401);
+      });
+
+      it("consumes a link for a verified address", async () => {
+        arrangeValidToken();
+        mockAccountSecurityRepo.findByUserId.mockResolvedValue({
+          ...buildRecord("active"),
+          emailVerifiedAt: new Date()
+        });
+        mockMagicLinkRepo.consume.mockResolvedValue(true);
+
+        const result = await policyService.consume(token);
+
+        expect(result.success).toBe(true);
+      });
+    });
+
     describe("request", () => {
       it("mints no token for a disabled account but returns the neutral response", async () => {
         mockUserRepo.findByEmail.mockResolvedValue({ id: "1", email } as unknown as User);

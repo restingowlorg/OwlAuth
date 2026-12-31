@@ -23,6 +23,7 @@ owlauth, published as `@restingowlorg/owlauth`, gives your Node.js app the core 
 - **Credentials authentication**: Sign up users, log them in, and rotate passwords through one library surface.
 - **Passwordless magic links**: Request, verify, and consume single-use login tokens.
 - **Password recovery**: A dedicated reset flow, separate from magic-link login, with enumeration-safe requests and atomic single-use tokens.
+- **Email verification**: Prove a user controls their mailbox, and optionally require it before password login, magic links, or recovery.
 - **PostgreSQL and MongoDB adapters**: Use the same auth API across two common persistence stacks.
 - **Password hygiene controls**: Enforce minimum strength with `zxcvbn`, reject context-based weak passwords, and check candidate passwords against Have I Been Pwned using the k-anonymity API.
 - **Typed audit events**: Every auth operation emits a versioned, redacted event to a per-manager audit sink you supply, or to the console by default. Passwords, tokens, cookies, and authorization data are never included. See [Audit Events](docs/AUDIT_EVENTS.md).
@@ -32,13 +33,13 @@ owlauth, published as `@restingowlorg/owlauth`, gives your Node.js app the core 
 
 ## Support Matrix
 
-| Area          | Current Support                            |
-| ------------- | ------------------------------------------ |
-| Runtime       | Node.js 18+                                |
-| Language      | TypeScript, JavaScript                     |
-| Module output | CommonJS                                   |
-| Databases     | PostgreSQL, MongoDB                        |
-| Auth flows    | Credentials, Magic Link, Password Recovery |
+| Area          | Current Support                                                |
+| ------------- | -------------------------------------------------------------- |
+| Runtime       | Node.js 18+                                                    |
+| Language      | TypeScript, JavaScript                                         |
+| Module output | CommonJS                                                       |
+| Databases     | PostgreSQL, MongoDB                                            |
+| Auth flows    | Credentials, Magic Link, Password Recovery, Email Verification |
 
 ## Installation
 
@@ -154,16 +155,16 @@ const auth = await createAuthManager({
 | Status                       | Effect on authentication                                                                                                        |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `active`                     | Authenticates normally.                                                                                                         |
-| `pending_email_verification` | Authenticates normally. Stored for your application to act on.                                                                  |
+| `pending_email_verification` | Authenticates normally, unless [email verification](#email-verification-flow) requires a verified address for that flow.        |
 | `disabled`                   | Denied. Login returns the same `401 Invalid credentials.` as a wrong password, and magic links are neither issued nor accepted. |
 | anything else                | Denied. A status owlauth does not recognise — a typo or case mismatch — fails safe rather than permitting authentication.       |
 | **no record**                | Denied. The account was never provisioned, so it cannot authenticate until a record exists.                                     |
 
-`signup()` records a new account as `active`, and **returns a failure if it cannot**. The user row cannot be rolled back, so the guarantee is that an unprovisioned account is unreachable: no record means no authentication, on either path, including during the provisioning window. Retrying the signup finishes provisioning while still answering with the ordinary duplicate response, and leaves an account that already has a record untouched.
+`signup()` records a new account as `active` (or `pending_email_verification` with [`emailVerification.requireOnSignup`](#email-verification-flow)), and **returns a failure if it cannot**. The user row cannot be rolled back, so the guarantee is that an unprovisioned account is unreachable: no record means no authentication, on either path, including during the provisioning window. Retrying the signup finishes provisioning while still answering with the ordinary duplicate response, and leaves an account that already has a record untouched.
 
 A status that does not permit authentication also refuses `changePassword()`, with the same response as a wrong current password.
 
-Applications set `disabled` with their own database write; OwlAuth exposes no status-management API. **Do not disable an account by deleting its record** — a deleted record is indistinguishable from an unfinished signup, so the next signup attempt for that address would recreate it as `active`. Set `status` to `disabled` instead.
+Applications set `disabled` with their own database write. Apart from email verification, which moves `pending_email_verification` to `active`, OwlAuth exposes no status-management API. **Do not disable an account by deleting its record** — a deleted record is indistinguishable from an unfinished signup, so the next signup attempt for that address would recreate it as `active`. Set `status` to `disabled` instead.
 
 > **⚠️ The migration backfill is mandatory.** Existing users have no record, and a missing record denies authentication. Run the [migration](docs/migrations/ROOS-34-account-identity-state.md) in full, including the backfill, before enabling the option — it includes a query to verify no user is left behind.
 
@@ -384,23 +385,106 @@ app.post("/auth/recovery/confirm", recoveryConfirmLimiter, async (req, res) => {
 
 Serve the page at `baseUrl` with `Referrer-Policy: no-referrer`, and have it `POST` the token to your confirm endpoint along with the new password. Do not redeem the token on the `GET` that opens the link: mail scanners follow links. The page should not log the URL.
 
+### Email Verification Flow
+
+Email verification proves that the user controls the mailbox on their local account. A verification token authorises exactly one thing: marking the address verified. Using one creates no session, and OwlAuth issues no bearer, access, refresh, or JWT token. Changing a user's email address is out of scope: it needs recent authentication and its own verification design.
+
+It requires [account identity state](#account-identity-state), because the result is stored there (`email_verified_at`, and `status` moving from `pending_email_verification` to `active`). On PostgreSQL it also needs the action token table's `purpose` constraint widened; see the [migration](docs/migrations/ROOS-36-email-verification.md).
+
+```ts
+const auth = await createAuthManager({
+  adapter: new PostgresAdapter({
+    postgresUrl: process.env.POSTGRES_URL!,
+    userTableName: "users",
+    accountSecurityTableName: "account_security",
+    actionTokenTableName: "action_tokens" // Mongo: actionTokenCollectionName (required)
+  }),
+  authTypes: ["credentials", "emailVerification"],
+  accountSecurity: true,
+  emailVerification: {
+    // Called once per issued token. Enqueue the email; do not send it inline.
+    deliver: async ({ email, url, expiresAt }) => {
+      await mailQueue.enqueue("verify-email", { to: email, url, expiresAt });
+    },
+    baseUrl: "https://app.example/verify-email",
+    // The only redirects request() accepts. Anything else is a 400.
+    allowedRedirectUrls: ["https://app.example/welcome"],
+    // New signups start as pending_email_verification and are sent a token.
+    requireOnSignup: true,
+    // Refuse unverified addresses for these flows.
+    requireVerifiedEmailFor: ["login", "magicLink", "recovery"]
+  }
+});
+
+// Resend. Always 202, whether or not the address exists or is already verified.
+await auth.emailVerification.request("user@example.com", {
+  redirectUrl: "https://app.example/welcome"
+});
+
+// 200 { userId, alreadyVerified }, or 400 for any unusable token
+const result = await auth.emailVerification.confirm(tokenFromLink);
+```
+
+How it behaves:
+
+1. `request(email)` returns the same `202` for every address after a minimum wait, as `recovery.request()` does. The account lookup, token write and `deliver` call run after it has resolved. No token is sent for an unknown address, a `disabled` account, or an address that is already verified. The real outcome is reported only in [audit events](docs/AUDIT_EVENTS.md).
+2. The only error is a `redirectUrl` that is not exactly one of `allowedRedirectUrls`, compared after URL normalisation. It is rejected with `400 Redirect URL is not allowed.` before any lookup, so it says nothing about the address. Arbitrary caller-supplied redirects are never accepted. An accepted redirect is passed to `deliver` and added to the link as a `redirect` parameter.
+3. Tokens are `selector.verifier`, with only a SHA-256 hash of the verifier stored, bound to the `email_verification` purpose. They expire after 60 minutes by default (`tokenTtlMinutes`, 5–1440). A new request supersedes earlier tokens.
+4. `confirm(token)` spends the token and updates account state in one operation. PostgreSQL uses a single transaction. MongoDB uses a status-conditional single-document write, and puts the token back on a best-effort basis if that write fails. A `disabled` account is never marked verified: it gets the same `400` as a bad token, and the token is left unspent.
+
+**The verified-email policy.** `requireVerifiedEmailFor` refuses accounts whose `email_verified_at` is not set:
+
+| Flow          | What an unverified account gets                                                                                                                                   |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"login"`     | `403 Email address not verified.`, returned only after the password is verified, so only someone who knows it learns this. A wrong password still gets the `401`. |
+| `"magicLink"` | The usual neutral response from `request()` with no link minted; `verify()` and `consume()` refuse outstanding links with the generic `401`.                      |
+| `"recovery"`  | The usual `202` from `request()` with nothing sent; `confirm()` refuses outstanding tokens with the generic `400` and leaves them unspent.                        |
+
+The policy checks `email_verified_at`, not the status, so **existing `active` accounts are refused too** until they verify. Before switching it on for a populated database, either let those users verify through `request()`, or backfill `email_verified_at` for addresses you already trust (see the [migration](docs/migrations/ROOS-36-email-verification.md)). Setting `emailVerification` without `"emailVerification"` in `authTypes` is a startup error, because the policy would lock out accounts with no way to verify.
+
+#### Composing verification into an application
+
+OwlAuth does not send email and keeps no counters. Rate-limit the resend endpoint per address and per client with Owl Rate Limiter, and rate-limit `confirm` per client.
+
+> The rate-limiter wiring below is illustrative. Use the equivalent calls from the version you have installed.
+
+```ts
+import { verifyRequestLimiter, verifyConfirmLimiter } from "./rate-limits"; // Owl Rate Limiter
+
+app.post("/auth/verify-email/resend", verifyRequestLimiter, async (req, res) => {
+  const result = await auth.emailVerification.request(req.body.email, {
+    redirectUrl: req.body.redirectUrl,
+    correlationId: req.id
+  });
+  res.status(result.httpCode).json({ message: result.message });
+});
+
+app.post("/auth/verify-email", verifyConfirmLimiter, async (req, res) => {
+  const result = await auth.emailVerification.confirm(req.body.token, { correlationId: req.id });
+  res.status(result.httpCode).json({ message: result.message });
+});
+```
+
+Serve the page at `baseUrl` with `Referrer-Policy: no-referrer`, and have it `POST` the token to your confirm endpoint. Do not redeem the token on the `GET` that opens the link: mail scanners follow links. After a successful confirmation, send the user to the `redirect` parameter only if it is one of your own allow-listed URLs. OwlAuth only puts allow-listed values there, but the page receives the link from the user's browser.
+
 ## Configuration Options
 
 ### Shared Options
 
-| Option                    | Type                                             | Purpose                                                                                                                                                                                        |
-| ------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `authTypes`               | `("credentials" \| "magicLink" \| "recovery")[]` | Enables the supported auth flows. Defaults to credentials only.                                                                                                                                |
-| `recovery`                | `RecoveryOptions`                                | Required when `authTypes` includes `"recovery"`. `deliver` (required) receives each issued token; `baseUrl` builds a ready-made link; `tokenTtlMinutes` is 5–60, default 15.                   |
-| `blockedPasswords`        | `string[]`                                       | Rejects passwords containing the user's email, username, or any supplied blocked terms.                                                                                                        |
-| `magicLinkBaseUrl`        | `string`                                         | Base URL for magic link emails. When set, `request()` returns a ready-to-use URL in the format `{baseUrl}?token={token}`. When omitted, the raw token is returned for manual URL construction. |
-| `cryptoAdapter`           | `ICryptoAdapter`                                 | Replaces the default bcrypt-based crypto implementation.                                                                                                                                       |
-| `customMaskingKeys`       | `string[]`                                       | Adds case-insensitive keys to this manager's masking list. Not shared with other managers.                                                                                                     |
-| `auditSink`               | `AuditSink`                                      | Receives this manager's typed authentication events: a function, an `{ emit }` object, or a logger with `audit()`. Defaults to the console. See [Audit Events](docs/AUDIT_EVENTS.md).          |
-| `onAuditSinkError`        | `(error, event) => void`                         | Called when `auditSink` throws or rejects. Sink failures never change an auth result. Defaults to logging the failure.                                                                         |
-| `pwnedPasswordFailClosed` | `boolean`                                        | Rejects signups, password changes, and recovery confirmations when the breached-password API cannot be reached.                                                                                |
-| `usernameValidator`       | `(username: string) => boolean`                  | Overrides the default username validation rule. Default: `3–20 chars, alphanumeric + underscore only` (`/^[a-zA-Z0-9_]{3,20}$/`). Return `true` to accept, `false` to reject.                  |
-| `accountSecurity`         | `boolean`                                        | Enables account identity state. Denies authentication for `disabled` accounts and records new signups as `active`. Requires the account security table or collection. Defaults to `false`.     |
+| Option                    | Type                                                                    | Purpose                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `authTypes`               | `("credentials" \| "magicLink" \| "recovery" \| "emailVerification")[]` | Enables the supported auth flows. Defaults to credentials only.                                                                                                                                                                                                                                                                            |
+| `recovery`                | `RecoveryOptions`                                                       | Required when `authTypes` includes `"recovery"`. `deliver` (required) receives each issued token; `baseUrl` builds a ready-made link; `tokenTtlMinutes` is 5–60, default 15.                                                                                                                                                               |
+| `emailVerification`       | `EmailVerificationOptions`                                              | Required when `authTypes` includes `"emailVerification"`, and rejected otherwise. `deliver` (required); `baseUrl`; `allowedRedirectUrls`; `tokenTtlMinutes` (5–1440, default 60); `requireOnSignup` (default `false`); `requireVerifiedEmailFor` (`"login"`, `"magicLink"`, `"recovery"`; default none). Requires `accountSecurity: true`. |
+| `blockedPasswords`        | `string[]`                                                              | Rejects passwords containing the user's email, username, or any supplied blocked terms.                                                                                                                                                                                                                                                    |
+| `magicLinkBaseUrl`        | `string`                                                                | Base URL for magic link emails. When set, `request()` returns a ready-to-use URL in the format `{baseUrl}?token={token}`. When omitted, the raw token is returned for manual URL construction.                                                                                                                                             |
+| `cryptoAdapter`           | `ICryptoAdapter`                                                        | Replaces the default bcrypt-based crypto implementation.                                                                                                                                                                                                                                                                                   |
+| `customMaskingKeys`       | `string[]`                                                              | Adds case-insensitive keys to this manager's masking list. Not shared with other managers.                                                                                                                                                                                                                                                 |
+| `auditSink`               | `AuditSink`                                                             | Receives this manager's typed authentication events: a function, an `{ emit }` object, or a logger with `audit()`. Defaults to the console. See [Audit Events](docs/AUDIT_EVENTS.md).                                                                                                                                                      |
+| `onAuditSinkError`        | `(error, event) => void`                                                | Called when `auditSink` throws or rejects. Sink failures never change an auth result. Defaults to logging the failure.                                                                                                                                                                                                                     |
+| `pwnedPasswordFailClosed` | `boolean`                                                               | Rejects signups, password changes, and recovery confirmations when the breached-password API cannot be reached.                                                                                                                                                                                                                            |
+| `usernameValidator`       | `(username: string) => boolean`                                         | Overrides the default username validation rule. Default: `3–20 chars, alphanumeric + underscore only` (`/^[a-zA-Z0-9_]{3,20}$/`). Return `true` to accept, `false` to reject.                                                                                                                                                              |
+| `accountSecurity`         | `boolean`                                                               | Enables account identity state. Denies authentication for `disabled` accounts and records new signups as `active` (or `pending_email_verification` with `emailVerification.requireOnSignup`). Requires the account security table or collection. Defaults to `false`.                                                                      |
 
 > **Important:** The built-in adapters require database-level, non-partial, single-field unique indexes or constraints for both `email` and `username`. OwlAuth verifies those requirements while connecting. This is essential: application-level duplicate checks improve the user experience but cannot prevent concurrent signups from creating duplicate identities. Custom repositories must provide equivalent database-level uniqueness guarantees.
 
@@ -414,6 +498,8 @@ Serve the page at `baseUrl` with `Referrer-Policy: no-referrer`, and have it `PO
 - `magicLink.consume()`: `correlationId`
 - `recovery.request()`: `correlationId`
 - `recovery.confirm()`: `blockedPasswords`, `pwnedPasswordFailClosed`, `correlationId`
+- `emailVerification.request()`: `redirectUrl`, `correlationId`
+- `emailVerification.confirm()`: `correlationId`
 
 ## Response Model
 
@@ -488,6 +574,16 @@ Here's exactly what owlauth does, and where each decision comes from. Every cont
 | Same password policy throughout | The new password passes the same length, blocked-term, strength, and breach checks as signup and password change.                                                            | [Auth Cheat Sheet — Password Strength Controls](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#implement-proper-password-strength-controls) |
 | No automatic login              | A successful reset grants no session or token. Existing magic links are invalidated.                                                                                         | [Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html), do not log the user in automatically                        |
 
+### Email Verification
+
+| Control                       | What the library does                                                                                                                                               | OWASP reference                                                                                                                                                         |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Consistent request response   | `emailVerification.request()` returns the same `202` for unknown, verified and unverified addresses, after a minimum duration, with account-specific work deferred. | [Auth Cheat Sheet, Authentication and Error Messages](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#authentication-and-error-messages) |
+| Random, hashed, purpose-bound | Tokens come from Node's CSPRNG. Only a SHA-256 hash of the secret half is stored, bound to the `email_verification` purpose.                                        | [Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html), URL tokens                                              |
+| Short-lived and single-use    | Tokens expire after 60 minutes by default (5–1440 configurable). Confirmation spends the token and updates account state atomically.                                | [Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html), single-use tokens that expire                           |
+| No open redirects             | Only redirects on the configured allow-list are accepted; anything else is rejected with a `400`.                                                                   | [Unvalidated Redirects and Forwards Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Unvalidated_Redirects_and_Forwards_Cheat_Sheet.html)                    |
+| No automatic login            | Verifying an address grants no session or token.                                                                                                                    | [Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html), do not log the user in automatically                    |
+
 ### Security Logging and Audit Trail
 
 | Control                    | What the library does                                                                                                                                                                                                                                                                                                                                                                                                             | OWASP reference                                                                                                                                                                                                                              |
@@ -501,11 +597,11 @@ Here's exactly what owlauth does, and where each decision comes from. Every cont
 The table above covers what this library actually does. It's **not** an OWASP certification, and it won't make your app ASVS-compliant on its own. You still need to handle:
 
 - TLS and secure transport
-- secure email delivery for magic links and recovery messages
-- rate limiting, brute-force protection, and account lockout
+- secure email delivery for magic links, recovery and verification messages
+- rate limiting, brute-force protection, and account lockout, including the email verification resend endpoint
 - session management, including revoking sessions and application tokens after a password recovery
 - CSRF defenses where relevant
-- account verification workflows
+- changing a user's email address, which needs recent authentication and re-verification
 - MFA or passkeys if the risk model requires them
 - authorization and role enforcement
 

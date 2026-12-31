@@ -7,14 +7,15 @@ import {
 } from "../services/recovery.service";
 import { AuthDB } from "../repositories/contracts";
 import { AuthOptions, AuthType, IAuthMethods } from "../core/types";
-import { IAuthStrategy, Mutable } from "./types";
+import { IAuthStrategy, Mutable, StrategyContext } from "./types";
 
 export class RecoveryAuthStrategy implements IAuthStrategy {
   register(
     target: Mutable<Partial<IAuthMethods>>,
     db: AuthDB,
     options: AuthOptions<AuthType>,
-    logger: IAuditLogger
+    logger: IAuditLogger,
+    context?: StrategyContext
   ): void {
     const cryptoAdapter = options.cryptoAdapter || new BcryptAdapter();
 
@@ -64,7 +65,8 @@ export class RecoveryAuthStrategy implements IAuthStrategy {
         baseUrl: recovery.baseUrl,
         tokenTtlMinutes: recovery.tokenTtlMinutes
       },
-      accountSecurityRepo
+      accountSecurityRepo,
+      context?.requireVerifiedEmailFor.includes("recovery") ?? false
     );
 
     target.recovery = {

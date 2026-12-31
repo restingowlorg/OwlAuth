@@ -21,7 +21,8 @@ export class MagicLinkService {
     private crypto: ICryptoAdapter,
     private logger: IAuditLogger,
     private magicLinkBaseUrl?: string,
-    private accountSecurity?: AccountSecurityRepository
+    private accountSecurity?: AccountSecurityRepository,
+    private requireVerifiedEmail = false
   ) {}
 
   /**
@@ -32,11 +33,21 @@ export class MagicLinkService {
    * record that a password login does. An absent record means the account was never
    * provisioned and blocks; an unrecognised status blocks; only the permitted statuses pass.
    */
-  private async isAuthenticationBlocked(userId: string): Promise<boolean> {
-    if (!this.accountSecurity) return false;
+  private async authenticationBlockReason(userId: string): Promise<string | null> {
+    if (!this.accountSecurity) return null;
 
     const accountState = await this.accountSecurity.findByUserId(userId);
-    return !accountState || !isAuthenticationPermitted(accountState.status);
+    if (!accountState || !isAuthenticationPermitted(accountState.status)) {
+      return "Account status does not permit authentication";
+    }
+
+    // Answered exactly like a blocked status: a magic link is reached without a password,
+    // so saying "unverified" here would reveal account state to anyone holding the address.
+    if (this.requireVerifiedEmail && !accountState.emailVerifiedAt) {
+      return "Email not verified";
+    }
+
+    return null;
   }
 
   /** Request a magic link (passwordless login) */
@@ -72,13 +83,14 @@ export class MagicLinkService {
         };
       }
 
-      if (await this.isAuthenticationBlocked(user.id)) {
+      const requestBlockReason = await this.authenticationBlockReason(user.id);
+      if (requestBlockReason) {
         // Do not mint a credential for a blocked account, and do not reveal that it exists.
         this.logger.audit({
           type: "MAGIC_LINK_FAILURE",
           email,
           userId: user.id,
-          metadata: { reason: "Account status does not permit authentication" },
+          metadata: { reason: requestBlockReason },
           correlationId: options?.correlationId
         });
 
@@ -256,11 +268,12 @@ export class MagicLinkService {
         };
       }
 
-      if (await this.isAuthenticationBlocked(String(record.userId))) {
+      const verifyBlockReason = await this.authenticationBlockReason(String(record.userId));
+      if (verifyBlockReason) {
         this.logger.audit({
           type: "MAGIC_LINK_FAILURE",
           userId: record.userId,
-          metadata: { reason: "Account status does not permit authentication" },
+          metadata: { reason: verifyBlockReason },
           correlationId: options?.correlationId
         });
         return {
@@ -357,12 +370,13 @@ export class MagicLinkService {
         };
       }
 
-      if (await this.isAuthenticationBlocked(String(record.userId))) {
+      const consumeBlockReason = await this.authenticationBlockReason(String(record.userId));
+      if (consumeBlockReason) {
         // Deny before consuming, so the token is left untouched.
         this.logger.audit({
           type: "MAGIC_LINK_FAILURE",
           userId: record.userId,
-          metadata: { reason: "Account status does not permit authentication" },
+          metadata: { reason: consumeBlockReason },
           correlationId: options?.correlationId
         });
         return {

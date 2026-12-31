@@ -3,14 +3,15 @@ import { IAuditLogger } from "../infra/security/types";
 import { MagicLinkService } from "../services/magic-link.service";
 import { AuthDB } from "../repositories/contracts";
 import { AuthOptions, AuthType, IAuthMethods } from "../core/types";
-import { IAuthStrategy, Mutable } from "./types";
+import { IAuthStrategy, Mutable, StrategyContext } from "./types";
 
 export class MagicLinkAuthStrategy implements IAuthStrategy {
   register(
     target: Mutable<Partial<IAuthMethods>>,
     db: AuthDB,
     options: AuthOptions<AuthType>,
-    logger: IAuditLogger
+    logger: IAuditLogger,
+    context?: StrategyContext
   ): void {
     const cryptoAdapter = options.cryptoAdapter || new BcryptAdapter();
     if (!db.magicLinkRepo) {
@@ -26,7 +27,8 @@ export class MagicLinkAuthStrategy implements IAuthStrategy {
       cryptoAdapter,
       logger,
       options.magicLinkBaseUrl,
-      accountSecurityRepo
+      accountSecurityRepo,
+      context?.requireVerifiedEmailFor.includes("magicLink") ?? false
     );
 
     target.magicLink = {
